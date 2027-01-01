@@ -1,0 +1,826 @@
+/// Parquet files: every flat column, turned into the same delimited text as the other formats.
+/// The official package reads footers and sums but does not hand out rows, nor the logical types
+/// that say an integer is a date. See docs/decisions.md.
+namespace dracula
+
+pub enum ParquetError { Damaged, Unsupported, TooLarge }
+
+/// Reads the compact encoding of Thrift, the format of Parquet's metadata.
+priv struct Reader { priv at: u64 }
+
+priv fn byte_at(d: [u8], mut r: Reader) -> u8 fails { ParquetError } {
+    if r.at >= d.len() { fail .Damaged }
+    let b = d[r.at]
+    r.at += 1
+    b
+}
+
+priv fn varint(d: [u8], mut r: Reader) -> u64 fails { ParquetError } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = byte_at(d, mut r)?
+        if shift > 63 { fail .Damaged }
+        v = v | ((b & 0x7F).to_u64() << shift)
+        if b < 0x80 { return v }
+        shift += 7
+    }
+}
+
+@inline(always)
+priv fn unzigzag(v: u64) -> i64 { std.u64.cast_signed((v >> 1) ^ std.u64.wrapping_neg(v & 1)) }
+
+priv fn signed(d: [u8], mut r: Reader) -> i64 fails { ParquetError } { unzigzag(varint(d, mut r)?) }
+
+priv fn binary(d: [u8], mut r: Reader) -> [u8] fails { ParquetError } {
+    let n = varint(d, mut r)?
+    if n > d.len() - r.at { fail .Damaged }
+    let from = r.at
+    r.at += n
+    d[from..from + n]
+}
+
+/// Type of the next field and its id, or type 0 at the end of the struct.
+priv fn field(d: [u8], mut r: Reader, last: i64) -> (u8, i64) fails { ParquetError } {
+    let b = byte_at(d, mut r)?
+    let kind = b & 15
+    if kind == 0 { return (0u8, 0) }
+    let delta = (b >> 4).to_i64()
+    if delta > 0 { return (kind, last + delta) }
+    let id = signed(d, mut r)?
+    if id < 0 || id > 32767 { fail .Damaged }
+    (kind, id)
+}
+
+priv fn list(d: [u8], mut r: Reader) -> (u8, u64) fails { ParquetError } {
+    let b = byte_at(d, mut r)?
+    let n = (b >> 4).to_u64()
+    if n == 15 { n = varint(d, mut r)? }
+    // Every element takes at least one byte, so a larger count is a lie.
+    if n > d.len() - r.at { fail .Damaged }
+    (b & 15, n)
+}
+
+priv fn skip(d: [u8], mut r: Reader, kind: u8, depth: u64) fails { ParquetError } {
+    if depth > 24 { fail .Damaged }
+    if kind == 1 || kind == 2 { return }
+    if kind == 3 { let _ = byte_at(d, mut r)?; return }
+    if kind >= 4 && kind <= 6 { let _ = varint(d, mut r)?; return }
+    if kind == 7 {
+        if d.len() - r.at < 8 { fail .Damaged }
+        r.at += 8
+        return
+    }
+    if kind == 8 { let _ = binary(d, mut r)?; return }
+    if kind == 9 || kind == 10 {
+        let (k, n) = list(d, mut r)?
+        for _ in 0..n {
+            // Booleans inside lists take a byte.
+            if k == 1 || k == 2 { let _ = byte_at(d, mut r)? } else { skip(d, mut r, k, depth + 1)? }
+        }
+        return
+    }
+    if kind == 11 {
+        let n = varint(d, mut r)?
+        if n == 0 { return }
+        if n > d.len() - r.at { fail .Damaged }
+        let b = byte_at(d, mut r)?
+        for _ in 0..n {
+            skip(d, mut r, b >> 4, depth + 1)?
+            skip(d, mut r, b & 15, depth + 1)?
+        }
+        return
+    }
+    if kind == 12 {
+        let last: i64 = 0
+        loop {
+            let (k, id) = field(d, mut r, last)?
+            if k == 0 { return }
+            last = id
+            skip(d, mut r, k, depth + 1)?
+        }
+    }
+    fail .Damaged
+}
+
+/// How the stored bytes become a cell.
+@derive(Copy, Eq)
+priv enum Meaning { Bool, Int, Unsigned, Float, Double, Text, Decimal, Date, Moment, Int96, Hex, Clock }
+
+priv struct Leaf {
+    priv name: str,
+    priv physical: i64,
+    priv length: u64,
+    priv optional: bool,
+    priv meaning: Meaning,
+    priv scale: u64,
+    /// Units per second of times and moments.
+    priv per_second: i64,
+    priv flat: bool,
+}
+
+@derive(Copy)
+priv struct Chunk { priv codec: i64, priv values: i64, priv data_at: i64, priv dict_at: i64, priv size: i64 }
+
+priv struct Group { priv rows: u64, priv chunks: Vec<Chunk> }
+
+priv struct Element {
+    priv name: str = "",
+    priv physical: i64 = -1,
+    priv length: i64 = 0,
+    priv repetition: i64 = 0,
+    priv children: i64 = 0,
+    priv converted: i64 = -1,
+    priv scale: i64 = 0,
+    /// Field number of the logical type, with its unit and sign details.
+    priv logical: i64 = 0,
+    priv unit: i64 = 0,
+    priv logical_scale: i64 = -1,
+    priv is_signed: bool = true,
+}
+
+priv fn logical_type(d: [u8], mut r: Reader, mut e: Element) fails { ParquetError } {
+    let last: i64 = 0
+    loop {
+        let (k, id) = field(d, mut r, last)?
+        if k == 0 { return }
+        last = id
+        e.logical = id
+        if k != 12 { skip(d, mut r, k, 0)?; continue }
+        let inner: i64 = 0
+        loop {
+            let (k2, id2) = field(d, mut r, inner)?
+            if k2 == 0 { break }
+            inner = id2
+            if id == 5 && id2 == 1 && k2 == 5 {
+                e.logical_scale = signed(d, mut r)?
+            } else if (id == 7 || id == 8) && id2 == 2 && k2 == 12 {
+                // Union of MILLIS, MICROS and NANOS.
+                let (k3, id3) = field(d, mut r, 0)?
+                if k3 != 0 {
+                    e.unit = id3
+                    skip(d, mut r, k3, 0)?
+                    let (end, _) = field(d, mut r, id3)?
+                    if end != 0 { fail .Damaged }
+                }
+            } else if id == 10 && id2 == 2 && (k2 == 1 || k2 == 2) {
+                e.is_signed = k2 == 1
+            } else {
+                skip(d, mut r, k2, 0)?
+            }
+        }
+    }
+}
+
+priv fn element(d: [u8], mut r: Reader) -> Element fails { ParquetError } {
+    let e = Element {}
+    let last: i64 = 0
+    loop {
+        let (k, id) = field(d, mut r, last)?
+        if k == 0 { return e }
+        last = id
+        if id == 4 && k == 8 {
+            e.name = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(binary(d, mut r)?.to_vec()))
+        } else if id == 10 && k == 12 {
+            logical_type(d, mut r, mut e)?
+        } else if k == 5 {
+            let v = signed(d, mut r)?
+            match id {
+                1 => { e.physical = v },
+                2 => { e.length = v },
+                3 => { e.repetition = v },
+                5 => { e.children = v },
+                6 => { e.converted = v },
+                7 => { e.scale = v },
+                _ => {},
+            }
+        } else {
+            skip(d, mut r, k, 0)?
+        }
+    }
+}
+
+priv fn leaf_of(e: Element, flat: bool) -> Leaf {
+    let meaning: Meaning = match e.physical {
+        0 => .Bool,
+        1 => .Int,
+        2 => .Int,
+        3 => .Int96,
+        4 => .Float,
+        5 => .Double,
+        6 => .Text,
+        _ => .Hex,
+    }
+    let per_second: i64 = 1
+    let scale: i64 = 0
+    let c = e.converted
+    let l = e.logical
+    if l == 5 || c == 5 {
+        meaning = .Decimal
+        scale = if e.logical_scale >= 0 { e.logical_scale } else { e.scale }
+    } else if l == 6 || c == 6 {
+        meaning = .Date
+    } else if l == 8 || c == 9 || c == 10 {
+        meaning = .Moment
+        per_second = if e.unit == 3 { 1000000000 } else if e.unit == 1 || c == 9 { 1000 } else { 1000000 }
+    } else if l == 7 || c == 7 || c == 8 {
+        meaning = .Clock
+        per_second = if e.unit == 3 { 1000000000 } else if e.unit == 1 || c == 7 { 1000 } else { 1000000 }
+    } else if (l == 10 && !e.is_signed) || (c >= 11 && c <= 14) {
+        meaning = .Unsigned
+    }
+    Leaf {
+        name: e.name.clone(), physical: e.physical, length: std.num.max(e.length, 0).to_u64(), optional: e.repetition == 1,
+        meaning, scale: std.num.clamp(scale, 0, 38).to_u64(), per_second, flat,
+    }
+}
+
+priv fn column_chunk(d: [u8], mut r: Reader) -> Chunk fails { ParquetError } {
+    let out = Chunk { codec: 0, values: 0, data_at: 0, dict_at: 0, size: 0 }
+    let last: i64 = 0
+    loop {
+        let (k, id) = field(d, mut r, last)?
+        if k == 0 { return out }
+        last = id
+        if id != 3 || k != 12 { skip(d, mut r, k, 0)?; continue }
+        let inner: i64 = 0
+        loop {
+            let (k2, id2) = field(d, mut r, inner)?
+            if k2 == 0 { break }
+            inner = id2
+            if k2 == 5 || k2 == 6 {
+                let v = signed(d, mut r)?
+                match id2 {
+                    4 => { out.codec = v },
+                    5 => { out.values = v },
+                    7 => { out.size = v },
+                    9 => { out.data_at = v },
+                    11 => { out.dict_at = v },
+                    _ => {},
+                }
+            } else {
+                skip(d, mut r, k2, 0)?
+            }
+        }
+    }
+}
+
+priv fn row_group(d: [u8], mut r: Reader) -> Group fails { ParquetError } {
+    let g = Group { rows: 0, chunks: [] }
+    let last: i64 = 0
+    loop {
+        let (k, id) = field(d, mut r, last)?
+        if k == 0 { return g }
+        last = id
+        if id == 1 && k == 9 {
+            let (_, n) = list(d, mut r)?
+            for _ in 0..n { g.chunks.push(column_chunk(d, mut r)?) }
+        } else if id == 3 && k == 6 {
+            let v = signed(d, mut r)?
+            if v < 0 { fail .Damaged }
+            g.rows = v.to_u64()
+        } else {
+            skip(d, mut r, k, 0)?
+        }
+    }
+}
+
+/// Header of a data or dictionary page.
+@derive(Copy)
+priv struct Page {
+    priv kind: i64 = -1,
+    priv full: i64 = 0,
+    priv packed: i64 = 0,
+    priv values: i64 = 0,
+    priv nulls: i64 = 0,
+    priv encoding: i64 = 0,
+    priv levels: i64 = 0,
+    priv level_encoding: i64 = 3,
+    priv repeats: i64 = 0,
+    priv compressed: bool = true,
+}
+
+priv fn page_header(d: [u8], mut r: Reader) -> Page fails { ParquetError } {
+    let p = Page {}
+    let last: i64 = 0
+    loop {
+        let (k, id) = field(d, mut r, last)?
+        if k == 0 { break }
+        last = id
+        if k == 5 && id <= 3 {
+            let v = signed(d, mut r)?
+            if id == 1 { p.kind = v } else if id == 2 { p.full = v } else { p.packed = v }
+        } else if k == 12 && (id == 5 || id == 7 || id == 8) {
+            let inner: i64 = 0
+            loop {
+                let (k2, id2) = field(d, mut r, inner)?
+                if k2 == 0 { break }
+                inner = id2
+                if k2 == 5 {
+                    let v = signed(d, mut r)?
+                    if id2 == 1 { p.values = v }
+                    if id == 5 || id == 7 {
+                        if id2 == 2 { p.encoding = v }
+                        if id == 5 && id2 == 3 { p.level_encoding = v }
+                    } else {
+                        if id2 == 2 { p.nulls = v }
+                        if id2 == 4 { p.encoding = v }
+                        if id2 == 5 { p.levels = v }
+                        if id2 == 6 { p.repeats = v }
+                    }
+                } else {
+                    if id == 8 && id2 == 7 && (k2 == 1 || k2 == 2) { p.compressed = k2 == 1 }
+                    skip(d, mut r, k2, 0)?
+                }
+            }
+        } else {
+            skip(d, mut r, k, 0)?
+        }
+    }
+    if p.full < 0 || p.packed < 0 || p.values < 0 || p.levels < 0 || p.repeats < 0 { fail .Damaged }
+    p
+}
+
+const MAX_PAGE: u64 = 268435456
+
+priv fn unpack_page(codec: i64, src: [u8], full: u64, mut out: Vec<u8>) fails { ParquetError } {
+    out.clear()
+    if full > MAX_PAGE { fail .TooLarge }
+    let got: u64 = match codec {
+        0 => { out.push_bytes(src); src.len() },
+        1 => snappy.decompress_into(src, full, mut out) catch { _ => fail .Damaged },
+        2 => std.compress.gzip.decompress_into(src, full, mut out) catch { _ => fail .Damaged },
+        6 => std.compress.zstd.decompress_into(src, full, mut out) catch { _ => fail .Damaged },
+        _ => fail .Unsupported,
+    }
+    if got != full { fail .Damaged }
+}
+
+/// Runs and bit-packed groups: levels, dictionary positions and booleans.
+priv fn read_runs(d: [u8], width: u64, count: u64, mut out: Vec<u32>) fails { ParquetError } {
+    out.clear()
+    if width == 0 {
+        for _ in 0..count { out.push(0) }
+        return
+    }
+    if width > 32 { fail .Damaged }
+    let r = Reader { at: 0 }
+    let mask: u64 = (1u64 << width) - 1
+    while out.len() < count {
+        let head = varint(d, mut r)?
+        if (head & 1) == 0 {
+            let n = head >> 1
+            let bytes = (width + 7) / 8
+            if n == 0 || bytes > d.len() - r.at { fail .Damaged }
+            let v: u64 = 0
+            for k in 0..bytes { v = v | (d[r.at + k].to_u64() << (k * 8)) }
+            r.at += bytes
+            for _ in 0..std.num.min(n, count - out.len()) { out.push(v.to_u32()) }
+        } else {
+            let groups = head >> 1
+            if groups == 0 || groups > (d.len() - r.at) / width + 1 { fail .Damaged }
+            let bits: u64 = 0
+            let have: u64 = 0
+            let end = std.num.min(r.at + groups * width, d.len())
+            let left = std.num.min(groups * 8, count - out.len())
+            let at = r.at
+            while left > 0 {
+                while have < width {
+                    if at >= end { fail .Damaged }
+                    bits = bits | (d[at].to_u64() << have)
+                    at += 1
+                    have += 8
+                }
+                out.push((bits & mask).to_u32())
+                bits = bits >> width
+                have -= width
+                left -= 1
+            }
+            r.at = end
+        }
+    }
+}
+
+/// DELTA_BINARY_PACKED. Returns the values and where they end.
+@overflow(wrap)
+priv fn read_deltas(d: [u8], from: u64, mut out: Vec<i64>) -> u64 fails { ParquetError } {
+    out.clear()
+    let r = Reader { at: from }
+    let block = varint(d, mut r)?
+    let minis = varint(d, mut r)?
+    let total = varint(d, mut r)?
+    let value = signed(d, mut r)?
+    if minis == 0 || minis > 512 || block == 0 || block > 1048576 || block % minis != 0 || block / minis % 8 != 0 || total > MAX_PAGE { fail .Damaged }
+    let per = block / minis
+    if total == 0 { return r.at }
+    out.push(value)
+    while out.len() < total {
+        let least = signed(d, mut r)?
+        let widths = r.at
+        if d.len() - r.at < minis { fail .Damaged }
+        r.at += minis
+        for m in 0..minis {
+            if out.len() >= total { break }
+            let w = d[widths + m].to_u64()
+            if w > 64 { fail .Damaged }
+            let size = per * w / 8
+            if size > d.len() - r.at { fail .Damaged }
+            for k in 0..per {
+                if out.len() >= total { break }
+                let v: u64 = 0
+                let bit = k * w
+                let got: u64 = 0
+                while got < w {
+                    let b = d[r.at + (bit + got) / 8].to_u64()
+                    let off = (bit + got) % 8
+                    v = v | ((b >> off) << got)
+                    got += 8 - off
+                }
+                if w < 64 { v = v & ((1u64 << w) - 1) }
+                value = value + least + std.u64.cast_signed(v)
+                out.push(value)
+            }
+            r.at += size
+        }
+    }
+    r.at
+}
+
+/// Values of a page as bytes: fixed width, or a run of texts with their ends.
+priv struct Values { priv bytes: Vec<u8>, priv ends: Vec<u32> }
+
+priv fn fixed_width(l: Leaf) -> u64 {
+    match l.physical {
+        1 | 4 => 4,
+        2 | 5 => 8,
+        3 => 12,
+        7 => l.length,
+        _ => 0,
+    }
+}
+
+priv fn read_plain(l: Leaf, d: [u8], count: u64, mut v: Values) fails { ParquetError } {
+    v.bytes.clear()
+    v.ends.clear()
+    if l.physical == 0 {
+        if count > d.len() * 8 { fail .Damaged }
+        for i in 0..count { v.bytes.push((d[i / 8] >> (i % 8).to_u8()) & 1) }
+        return
+    }
+    let w = fixed_width(l)
+    if w > 0 {
+        if count > d.len() / w { fail .Damaged }
+        v.bytes.push_bytes(d[0..count * w])
+        return
+    }
+    let at: u64 = 0
+    for _ in 0..count {
+        if d.len() - at < 4 { fail .Damaged }
+        let n = std.bytes.load_u32_le(d, at).to_u64()
+        at += 4
+        if n > d.len() - at { fail .Damaged }
+        v.bytes.push_bytes(d[at..at + n])
+        v.ends.push(v.bytes.len().to_u32())
+        at += n
+    }
+}
+
+priv fn push_ints(mut v: Values, l: Leaf, ints: Vec<i64>) {
+    for x in ints {
+        if l.physical == 1 { v.bytes.push_u32_le((std.i64.cast_unsigned(x) & 0xFFFFFFFF).to_u32()) } else { v.bytes.push_u64_le(std.i64.cast_unsigned(x)) }
+    }
+}
+
+priv fn read_values(l: Leaf, encoding: i64, d: [u8], count: u64, mut v: Values) fails { ParquetError } {
+    v.bytes.clear()
+    v.ends.clear()
+    if encoding == 0 { return read_plain(l, d, count, mut v)? }
+    if encoding == 3 && l.physical == 0 {
+        if d.len() < 4 { fail .Damaged }
+        let n = std.bytes.load_u32_le(d, 0).to_u64()
+        if n > d.len() - 4 { fail .Damaged }
+        let bits: Vec<u32> = []
+        read_runs(d[4..4 + n], 1, count, mut bits)?
+        for b in bits { v.bytes.push(b.to_u8()) }
+        return
+    }
+    let ints: Vec<i64> = []
+    if encoding == 5 && (l.physical == 1 || l.physical == 2) {
+        let _ = read_deltas(d, 0, mut ints)?
+        if ints.len() != count { fail .Damaged }
+        push_ints(mut v, l, ints)
+        return
+    }
+    if encoding == 6 && l.physical == 6 {
+        let at = read_deltas(d, 0, mut ints)?
+        if ints.len() != count { fail .Damaged }
+        for n in ints {
+            if n < 0 || n.to_u64() > d.len() - at { fail .Damaged }
+            v.bytes.push_bytes(d[at..at + n.to_u64()])
+            v.ends.push(v.bytes.len().to_u32())
+            at += n.to_u64()
+        }
+        return
+    }
+    if encoding == 7 && (l.physical == 6 || l.physical == 7) {
+        let at = read_deltas(d, 0, mut ints)?
+        let tails: Vec<i64> = []
+        at = read_deltas(d, at, mut tails)?
+        if ints.len() != count || tails.len() != count { fail .Damaged }
+        let before: u64 = 0
+        let size: u64 = 0
+        for i in 0..count {
+            let n = tails[i]
+            if ints[i] < 0 || ints[i].to_u64() > size || n < 0 || n.to_u64() > d.len() - at { fail .Damaged }
+            let from = v.bytes.len()
+            for k in 0..ints[i].to_u64() { v.bytes.push(v.bytes[before + k]) }
+            v.bytes.push_bytes(d[at..at + n.to_u64()])
+            v.ends.push(v.bytes.len().to_u32())
+            at += n.to_u64()
+            before = from
+            size = v.bytes.len() - from
+            if v.bytes.len() > MAX_PAGE { fail .TooLarge }
+        }
+        if l.physical == 7 { v.ends.clear() }
+        return
+    }
+    if encoding == 9 {
+        let w = fixed_width(l)
+        if w == 0 || count > d.len() / w { fail .Damaged }
+        let stride = d.len() / w
+        for i in 0..count { for k in 0..w { v.bytes.push(d[k * stride + i]) } }
+        return
+    }
+    fail .Unsupported
+}
+
+priv fn value_at(l: Leaf, v: Values, i: u64) -> [u8] {
+    if l.physical == 0 { return v.bytes.view_range(i, i + 1) }
+    let w = fixed_width(l)
+    if w > 0 { return v.bytes.view_range(i * w, i * w + w) }
+    v.bytes.view_range(if i > 0 { v.ends[i - 1].to_u64() } else { 0 }, v.ends[i].to_u64())
+}
+
+priv fn value_count(l: Leaf, v: Values) -> u64 {
+    if l.physical == 0 { return v.bytes.len() }
+    let w = fixed_width(l)
+    if w > 0 { v.bytes.len() / w } else { v.ends.len() }
+}
+
+/// Cells of one column in a row group.
+priv struct Cells { priv bytes: Vec<u8>, priv ends: Vec<u64> }
+
+priv fn push_moment(mut out: Vec<u8>, ticks: i64, per_second: i64) {
+    let secs = std.i64.div_floor(ticks, per_second)
+    let day = std.i64.div_floor(secs, 86400)
+    out.push(TYPED_DATE)
+    let clock = secs - day * 86400
+    write_date(mut out, day, clock)
+}
+
+/// Writes a big-endian two's complement decimal of up to 16 bytes.
+priv fn push_big_decimal(mut out: Vec<u8>, d: [u8], scale: u64) fails { ParquetError } {
+    if d.len() == 0 || d.len() > 16 { fail .Unsupported }
+    let negative = d[0] >= 0x80
+    let high: u64 = if negative { std.u64.MAX } else { 0 }
+    let low: u64 = high
+    for b in d {
+        high = (high << 8) | (low >> 56)
+        low = (low << 8) | b.to_u64()
+    }
+    if negative {
+        low = std.u64.wrapping_neg(low)
+        high = std.u64.wrapping_add(~high, if low == 0 { 1 } else { 0 })
+    }
+    let digits: Vec<u8> = []
+    while high > 0 || low > 0 {
+        let q1 = high / 10
+        let (q0, r0) = std.u64.div_rem_wide(std.u64.Wide { hi: high % 10, lo: low }, 10) catch { _ => fail .Damaged }
+        digits.push('0' + r0.to_u8())
+        high = q1
+        low = q0
+    }
+    while digits.len() <= scale { digits.push('0') }
+    if negative { out.push('-') }
+    let i = digits.len()
+    while i > 0 {
+        if i == scale { out.push('.') }
+        i -= 1
+        out.push(digits[i])
+    }
+}
+
+priv fn push_cell(l: Leaf, d: [u8], mut out: Vec<u8>) fails { ParquetError } {
+    let as_int: i64 = if l.physical == 1 { std.bytes.load_i32_le(d, 0).to_i64() } else if l.physical == 2 { std.bytes.load_i64_le(d, 0) } else { 0 }
+    match l.meaning {
+        .Bool => out.push_str(if d[0] == 1 { "TRUE" } else { "FALSE" }),
+        .Int => { out.push(TYPED_NUMBER); out.push_i64(as_int) },
+        .Unsigned => {
+            out.push(TYPED_NUMBER)
+            out.push_u64(if l.physical == 1 { std.bytes.load_u32_le(d, 0).to_u64() } else { std.bytes.load_u64_le(d, 0) })
+        },
+        .Float => {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(d, 0))
+            if std.f32.is_finite(v) { out.push(TYPED_NUMBER); out.push_str("$v") }
+        },
+        .Double => {
+            let v = std.f64.from_bits(std.bytes.load_u64_le(d, 0))
+            if std.f64.is_finite(v) { out.push(TYPED_NUMBER); out.push_str("$v") }
+        },
+        .Text => push_clean(mut out, d),
+        .Decimal => {
+            out.push(TYPED_NUMBER)
+            if l.physical == 1 || l.physical == 2 {
+                let raw: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                let u = std.i64.cast_unsigned(as_int)
+                for k in 0..8u64 { raw[k] = ((u >> (56 - k * 8)) & 255).to_u8() }
+                push_big_decimal(mut out, raw[0..8], l.scale)?
+            } else {
+                push_big_decimal(mut out, d, l.scale)?
+            }
+        },
+        .Date => {
+            out.push(TYPED_DATE)
+            write_date(mut out, as_int, -1)
+        },
+        .Moment => push_moment(mut out, as_int, l.per_second),
+        .Clock => write_clock(mut out, std.i64.rem_floor(as_int / l.per_second, 86400)),
+        .Int96 => {
+            // Nanoseconds in the day, then the Julian day.
+            let nanos = std.bytes.load_i64_le(d, 0)
+            let day = std.bytes.load_i32_le(d, 8).to_i64() - 2440588
+            out.push(TYPED_DATE)
+            write_date(mut out, day + std.i64.div_floor(nanos, 86400000000000), std.i64.rem_floor(nanos, 86400000000000) / 1000000000)
+        },
+        .Hex => {
+            for b in d {
+                let hex = "0123456789abcdef"
+                out.push(hex.byte((b >> 4).to_u64()))
+                out.push(hex.byte((b & 15).to_u64()))
+            }
+        },
+    }
+}
+
+priv fn read_chunk(file: [u8], l: Leaf, c: Chunk, rows: u64) -> Cells fails { ParquetError } {
+    let start = if c.dict_at > 0 && c.dict_at < c.data_at { c.dict_at } else { c.data_at }
+    if start < 4 || c.size < 0 || start.to_u64() > file.len() || c.size.to_u64() > file.len() - start.to_u64() { fail .Damaged }
+    let d = file[start.to_u64()..start.to_u64() + c.size.to_u64()]
+    let cells = Cells { bytes: [], ends: Vec.with_capacity(std.num.min(rows, 1_000_000)) }
+    let dict = Values { bytes: [], ends: [] }
+    // Cells of dictionary entries, made once.
+    let words = Cells { bytes: [], ends: [] }
+    let page: Vec<u8> = []
+    let levels: Vec<u32> = []
+    let codes: Vec<u32> = []
+    let values = Values { bytes: [], ends: [] }
+    let r = Reader { at: 0 }
+    while cells.ends.len() < rows {
+        if r.at >= d.len() { fail .Damaged }
+        let p = page_header(d, mut r)?
+        if p.packed.to_u64() > d.len() - r.at { fail .Damaged }
+        let body = d[r.at..r.at + p.packed.to_u64()]
+        r.at += p.packed.to_u64()
+        let count = p.values.to_u64()
+        if p.kind == 2 {
+            unpack_page(c.codec, body, p.full.to_u64(), mut page)?
+            read_plain(l, page.view_of(), count, mut dict)?
+            words.bytes.clear()
+            words.ends.clear()
+            for i in 0..count {
+                push_cell(l, value_at(l, dict, i), mut words.bytes)?
+                words.ends.push(words.bytes.len())
+            }
+            continue
+        }
+        if p.kind != 0 && p.kind != 3 { continue }
+        if count > rows - cells.ends.len() { fail .Damaged }
+        let from: u64 = 0
+        let filled = count
+        if p.kind == 0 {
+            unpack_page(c.codec, body, p.full.to_u64(), mut page)?
+            if l.optional {
+                if p.level_encoding != 3 || page.len() < 4 { fail .Unsupported }
+                let n = std.bytes.load_u32_le(page.view_of(), 0).to_u64()
+                if n > page.len() - 4 { fail .Damaged }
+                read_runs(page.view_range(4, 4 + n), 1, count, mut levels)?
+                from = 4 + n
+            }
+        } else {
+            let head = p.levels.to_u64() + p.repeats.to_u64()
+            if head > body.len() || head > p.full.to_u64() { fail .Damaged }
+            if l.optional {
+                read_runs(body[p.repeats.to_u64()..head], 1, count, mut levels)?
+            }
+            let rest = body[head..body.len()]
+            if rest.len() == 0 { page.clear() } else { unpack_page(if p.compressed { c.codec } else { 0 }, rest, p.full.to_u64() - head, mut page)? }
+        }
+        if l.optional {
+            filled = 0
+            for x in levels { if x == 1 { filled += 1 } }
+        }
+        let data = page.view_range(from, page.len())
+        let by_word = p.encoding == 8 || p.encoding == 2
+        if by_word {
+            if filled > 0 {
+                if data.len() == 0 { fail .Damaged }
+                read_runs(data[1..data.len()], data[0].to_u64(), filled, mut codes)?
+            }
+        } else if filled > 0 {
+            read_values(l, p.encoding, data, filled, mut values)?
+            if value_count(l, values) < filled { fail .Damaged }
+        }
+        let k: u64 = 0
+        for i in 0..count {
+            if !l.optional || levels[i] == 1 {
+                if by_word {
+                    let w = codes[k].to_u64()
+                    if w >= words.ends.len() { fail .Damaged }
+                    cells.bytes.push_bytes(words.bytes.view_range(if w > 0 { words.ends[w - 1] } else { 0 }, words.ends[w]))
+                } else {
+                    push_cell(l, value_at(l, values, k), mut cells.bytes)?
+                }
+                k += 1
+            }
+            cells.ends.push(cells.bytes.len())
+        }
+        if cells.bytes.len() > 2_000_000_000 { fail .TooLarge }
+    }
+    cells
+}
+
+/// Turns a Parquet file into delimited text. Also returns the names of nested columns left out.
+pub fn read_parquet(file: [u8]) -> (Vec<u8>, Vec<str>) fails { ParquetError } {
+    let n = file.len()
+    if n < 12 || !same_text(file[n - 4..n], "par1") { fail .Damaged }
+    let size = std.bytes.load_u32_le(file, n - 8).to_u64()
+    if size > n - 12 { fail .Damaged }
+    let d = file[n - 8 - size..n - 8]
+    let r = Reader { at: 0 }
+    let elements: Vec<Element> = []
+    let groups: Vec<Group> = []
+    let last: i64 = 0
+    loop {
+        let (k, id) = field(d, mut r, last)?
+        if k == 0 { break }
+        last = id
+        if id == 2 && k == 9 {
+            let (_, count) = list(d, mut r)?
+            for _ in 0..count { elements.push(element(d, mut r)?) }
+        } else if id == 4 && k == 9 {
+            let (_, count) = list(d, mut r)?
+            for _ in 0..count { groups.push(row_group(d, mut r)?) }
+        } else {
+            skip(d, mut r, k, 0)?
+        }
+    }
+    let leaves: Vec<Leaf> = []
+    let nested: Vec<str> = []
+    // The first element is the root. A group with children holds nested data.
+    let i: u64 = 1
+    while i < elements.len() {
+        if elements[i].children > 0 {
+            nested.push(elements[i].name.clone())
+            let left = std.num.min(elements[i].children, 1000000)
+            i += 1
+            while left > 0 && i < elements.len() {
+                left += std.num.clamp(elements[i].children, 0, 1000000) - 1
+                if elements[i].children <= 0 { leaves.push(leaf_of(elements[i], false)) }
+                i += 1
+            }
+        } else {
+            let flat = elements[i].repetition != 2
+            if !flat { nested.push(elements[i].name.clone()) }
+            leaves.push(leaf_of(elements[i], flat))
+            i += 1
+        }
+    }
+    let out: Vec<u8> = []
+    let first = true
+    for l in leaves {
+        if l.flat {
+            if !first { out.push(CELL_END) }
+            first = false
+            push_clean(mut out, std.bytes.of_str(l.name).view_of())
+        }
+    }
+    if first { fail .Unsupported }
+    out.push('\n')
+    for g in groups {
+        if g.chunks.len() != leaves.len() || g.rows > 200_000_000 { fail .Damaged }
+        let cols: Vec<Cells> = []
+        for c in 0..leaves.len() {
+            if leaves[c].flat { cols.push(read_chunk(file, leaves[c], g.chunks[c], g.rows)?) }
+        }
+        for row in 0..g.rows {
+            for c in 0..cols.len() {
+                if c > 0 { out.push(CELL_END) }
+                let from: u64 = if row > 0 { cols[c].ends[row - 1] } else { 0 }
+                out.push_bytes(cols[c].bytes.view_range(from, cols[c].ends[row]))
+            }
+            out.push('\n')
+        }
+        if out.len() > 3_000_000_000 { fail .TooLarge }
+    }
+    (out, nested)
+}

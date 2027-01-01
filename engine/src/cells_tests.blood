@@ -1,0 +1,100 @@
+namespace dracula
+
+priv fn shape(s: str) -> NumberShape { number_shape(std.bytes.of_str(s).view_of()) }
+
+priv fn num(s: str, decimal: u8) -> (bool, i64, u64) {
+    let b = std.bytes.of_str(s)
+    if !number_shape(b.view_of()).ok { return (false, 0, 0) }
+    let d = read_number(b.view_of(), decimal)
+    (d.ok && !d.big, d.mant, d.scale)
+}
+
+test "Should_ReadBothDecimalMarks" {
+    assert num("1,234.56", '.') == (true, 123456, 2)
+    assert num("1.234,56", ',') == (true, 123456, 2)
+    assert num("1 234,5", ',') == (true, 12345, 1)
+    assert num("-0.50", '.') == (true, -5, 1)
+    assert num("(1.200,00)", ',') == (true, -1200, 0)
+    assert num("1.5e3", '.') == (true, 1500, 0)
+    assert num("12,34,567.8", '.') == (true, 12345678, 1)
+}
+
+test "Should_ReadUnits_When_CurrencyOrPercent" {
+    assert num("R$ 1.234,56", ',') == (true, 123456, 2)
+    assert num("-R$ 10,00", ',') == (true, -10, 0)
+    assert num("US$ 3.20", '.') == (true, 32, 1)
+    assert num("12,5 %", ',') == (true, 125, 1)
+    assert num("99 EUR", ',') == (true, 99, 0)
+    assert shape("R$ 5").unit == UNIT_BRL
+    assert shape("5 R$").unit == UNIT_BRL
+    assert shape("$5%").ok == false
+}
+
+test "Should_RaiseDoubt_When_OneMarkFitsTwoReadings" {
+    assert shape("1.234").mark == .MaybePoint
+    assert shape("1,234").mark == .MaybeComma
+    assert shape("0.234").mark == .Point
+    assert shape("1.234.567").mark == .Comma
+    assert shape("1234.567").mark == .Point
+}
+
+test "Should_RejectText_When_NotANumber" {
+    for s in ["", "abc", "12a", "1.2.3", "--5", "1,2,3", "12.34,5", "(5", "R$", "1 23", "e5", "1e", "$ $5"] {
+        assert !shape(s).ok
+    }
+    assert !num("1,5", '.').0
+    assert !num("1.5", ',').0
+}
+
+test "Should_KeepCodes_When_LeadingZero" {
+    assert shape("00123").leading_zero
+    assert !shape("0").leading_zero
+    assert !shape("0,5").leading_zero
+}
+
+priv fn day(s: str, order: DayOrder) -> (i64, i64, i64) {
+    let d = date_shape(std.bytes.of_str(s).view_of())
+    if !d.ok { return (0, 0, 0) }
+    let (fits, n) = resolve_date(d, order)
+    if fits { civil_from_days(n) } else { (0, 0, 0) }
+}
+
+test "Should_ReadDates_When_AnyCommonForm" {
+    for s in ["2025-04-03", "2025/4/3", "03/04/2025", "3.4.25", "03-04-2025 10:20", "3 Apr 2025", "3 de abril de 2025", "April 3, 2025", "20250403", "2025-04-03T10:20:30.123Z", "2025-04-03 10:20:30-03:00", "03/04/2025 10:20 PM"] {
+        assert day(s, .DayFirst) == (2025, 4, 3)
+    }
+    assert day("04/03/2025", .MonthFirst) == (2025, 4, 3)
+    assert day("mar\u{e7}o 2020", .DayFirst) == (2020, 3, 1)
+    assert day("2024-02-29", .DayFirst) == (2024, 2, 29)
+}
+
+test "Should_RejectDates_When_Impossible" {
+    for s in ["2025-02-29", "31/02/2025", "13/13/2025", "Marketing 2020", "2025-04-03 25:00", "1/2", "12:30", "99999999"] {
+        assert day(s, .DayFirst) == (0, 0, 0)
+    }
+    assert day("25/12/2025", .MonthFirst) == (0, 0, 0)
+}
+
+test "Should_AskAboutOrder_When_BothReadingsFit" {
+    assert date_shape(std.bytes.of_str("03/04/2025").view_of()).form == .Undecided
+    assert date_shape(std.bytes.of_str("13/04/2025").view_of()).form == .DayFirst
+    assert date_shape(std.bytes.of_str("04/13/2025").view_of()).form == .MonthFirst
+    assert date_shape(std.bytes.of_str("04/04/2025").view_of()).form == .Same
+}
+
+test "Should_MatchExcel_When_Serial" {
+    assert civil_from_days(days_from_serial(45658, false)) == (2025, 1, 1)
+    assert civil_from_days(days_from_serial(1, false)) == (1900, 1, 1)
+    assert civil_from_days(days_from_serial(61, false)) == (1900, 3, 1)
+}
+
+test "Should_KeepSumsExact_When_ScalesDiffer" {
+    let c = Column.new("x")
+    c.kind = .Number
+    for s in ["1", "0.1", "2.25", "", "oops"] {
+        c.add(std.bytes.of_str(s).view_of(), 0)
+    }
+    assert c.scale == 2
+    assert c.ints[0] == 100 && c.ints[1] == 10 && c.ints[2] == 225
+    assert c.blanks == 1 && c.bad_count == 1
+}

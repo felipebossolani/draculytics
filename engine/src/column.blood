@@ -1,0 +1,464 @@
+/// One column: what was seen while scanning, what it was decided to be, and its values.
+namespace dracula
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Number, Date }
+
+pub const NO_INT: i64 = -9223372036854775808
+pub const NO_DAY: i32 = -2147483648
+
+/// Distinct texts of a column. Codes start at 1; 0 is an empty cell.
+pub struct Dict {
+    pub bytes: Vec<u8>,
+    pub ends: Vec<u32>,
+    priv slots: Vec<u32>,
+}
+
+pub fn Dict.new() -> Dict { Dict { bytes: [], ends: [], slots: Vec.filled(64, 0) } }
+
+pub fn Dict.len(d: Dict) -> u64 { d.ends.len() }
+
+/// The text behind a code, which must be 1 or more.
+pub fn Dict.text(d: Dict, code: u64) -> [u8] {
+    let from: u64 = if code >= 2 { d.ends[code - 2].to_u64() } else { 0 }
+    d.bytes.view_range(from, d.ends[code - 1].to_u64())
+}
+
+@overflow(wrap)
+priv fn hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15 ^ s.len()
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        h = (h ^ std.bytes.load_u64_le(s, i)) * 0xBF58476D1CE4E5B9
+        h = h ^ (h >> 29)
+        i += 8
+    }
+    let tail: u64 = 0
+    while i < s.len() {
+        tail = (tail << 8) | s[i].to_u64()
+        i += 1
+    }
+    h = (h ^ tail) * 0x94D049BB133111EB
+    h ^ (h >> 32)
+}
+
+pub fn Dict.intern(mut d: Dict, s: [u8]) -> u32 {
+    let mask = d.slots.len() - 1
+    let at = hash_bytes(s) & mask
+    loop {
+        let code = d.slots[at]
+        if code == 0 { break }
+        if std.slice.eq(d.text(code.to_u64()), s) { return code }
+        at = (at + 1) & mask
+    }
+    d.bytes.push_bytes(s)
+    d.ends.push(d.bytes.len().to_u32())
+    let code = d.ends.len().to_u32()
+    d.slots[at] = code
+    if d.ends.len() * 2 > d.slots.len() { grow_dict(mut d) }
+    code
+}
+
+/// The code of a text, or 0 when it is not in the column.
+pub fn Dict.find(d: Dict, s: [u8]) -> u32 {
+    let mask = d.slots.len() - 1
+    let at = hash_bytes(s) & mask
+    loop {
+        let code = d.slots[at]
+        if code == 0 { return 0 }
+        if std.slice.eq(d.text(code.to_u64()), s) { return code }
+        at = (at + 1) & mask
+    }
+}
+
+priv fn grow_dict(mut d: Dict) {
+    let size = d.slots.len() * 4
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    for i in 0..d.ends.len() {
+        let at = hash_bytes(d.text(i + 1)) & (size - 1)
+        while slots[at] != 0 { at = (at + 1) & (size - 1) }
+        slots[at] = (i + 1).to_u32()
+    }
+    d.slots = slots
+}
+
+/// What a full pass over the column saw, before any decision.
+pub struct Stats {
+    pub filled: u64 = 0,
+    pub blank_words: u64 = 0,
+    pub numbers: u64 = 0,
+    pub integers: u64 = 0,
+    pub typed: u64 = 0,
+    pub leading_zero: u64 = 0,
+    pub point: u64 = 0,
+    pub comma: u64 = 0,
+    pub maybe_point: u64 = 0,
+    pub maybe_comma: u64 = 0,
+    pub units: Vec<u64>,
+    pub dates: u64 = 0,
+    pub day_first: u64 = 0,
+    pub month_first: u64 = 0,
+    pub undecided: u64 = 0,
+    pub compact: u64 = 0,
+    pub serials: u64 = 0,
+    /// A cell that shows the doubt, for the question to the person.
+    pub example: str = "",
+}
+
+pub fn Stats.new() -> Stats { Stats { units: Vec.filled(6, 0) } }
+
+/// A value that could not be read, with the place it came from.
+pub struct Bad { pub at: u32, pub text: str }
+
+pub const MAX_BAD_KEPT: u64 = 200
+
+pub struct Column {
+    pub name: str,
+    pub stats: Stats,
+    pub kind: Kind,
+    /// Set by the person. Decisions are not revisited after this.
+    pub fixed: bool = false,
+    pub blanks: u64 = 0,
+    pub bad_count: u64 = 0,
+    pub bad: Vec<Bad>,
+    /// Text.
+    pub codes: Vec<u32>,
+    pub dict: Dict,
+    /// Exact numbers: `ints[i] / 10^scale`. `floats` is used only when they do not fit.
+    pub ints: Vec<i64>,
+    pub scale: u64 = 0,
+    pub floats: Vec<f64>,
+    pub is_float: bool = false,
+    pub unit: u8 = 0,
+    pub decimal: u8 = '.',
+    /// Dates.
+    pub days: Vec<i32>,
+    pub secs: Vec<i32>,
+    pub order: DayOrder = .DayFirst,
+    pub serial: bool = false,
+    /// Questions only a person can answer.
+    pub ask_order: bool = false,
+    pub ask_decimal: bool = false,
+    /// Rows sorted by value with empty ones left out, built the first time it is needed.
+    pub sorted: Vec<u32>,
+    pub distinct: u64 = 0,
+}
+
+pub fn Column.new(move name: str) -> Column {
+    Column { name, stats: Stats.new(), kind: .Text, bad: [], codes: [], dict: Dict.new(), ints: [], floats: [], days: [], secs: [], sorted: [] }
+}
+
+/// Adds one trimmed cell to the statistics.
+pub fn Stats.see(mut st: Stats, cell: [u8]) {
+    if cell.len() == 0 { return }
+    st.filled += 1
+    let c = cell[0]
+    if c == TYPED_DATE {
+        st.dates += 1
+        st.typed += 1
+        return
+    }
+    let shape = number_shape(cell)
+    if shape.ok {
+        st.numbers += 1
+        if shape.typed { st.typed += 1 }
+        if shape.integer { st.integers += 1 }
+        if shape.leading_zero { st.leading_zero += 1 }
+        st.units[shape.unit.to_u64()] = st.units[shape.unit.to_u64()] + 1
+        match shape.mark {
+            .Silent => {},
+            .Point => { st.point += 1 },
+            .Comma => { st.comma += 1 },
+            .MaybePoint => {
+                st.maybe_point += 1
+                if st.example.is_empty() { st.example = show_cell(cell) }
+            },
+            .MaybeComma => {
+                st.maybe_comma += 1
+                if st.example.is_empty() { st.example = show_cell(cell) }
+            },
+        }
+        if shape.integer {
+            if cell.len() == 8 && date_shape(cell).ok { st.compact += 1 }
+            if cell.len() == 5 && c >= '2' && c <= '6' { st.serials += 1 }
+        }
+        return
+    }
+    let d = date_shape(cell)
+    if d.ok {
+        st.dates += 1
+        match d.form {
+            .DayFirst => { st.day_first += 1 },
+            .MonthFirst => { st.month_first += 1 },
+            .Undecided => {
+                st.undecided += 1
+                if st.example.is_empty() { st.example = show_cell(cell) }
+            },
+            _ => {},
+        }
+        return
+    }
+    if is_blank_word(cell) { st.blank_words += 1 }
+}
+
+/// A cell as the person wrote it, cut to a sane length.
+pub fn show_cell(cell: [u8]) -> str {
+    let s: [u8] = if cell.len() > 0 && cell[0] <= 2 { cell[1..cell.len()] } else { cell }
+    let n = std.num.min(s.len(), 120)
+    while n > 0 && n < s.len() && (s[n] & 0xC0) == 0x80 { n -= 1 }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(s[0..n])
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn name_has(name: str, words: [str]) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for w in words {
+        if low.contains(w) { return true }
+    }
+    false
+}
+
+/// Decides what a column is from its statistics. Anything with two readings raises a question.
+pub fn Column.decide(mut c: Column, file_decimal: u8) {
+    if c.fixed { return }
+    let real = c.stats.filled - c.stats.blank_words
+    c.kind = .Text
+    c.ask_order = false
+    c.ask_decimal = false
+    c.serial = false
+    if real == 0 { return }
+    let dates = c.stats.dates
+    let numbers = c.stats.numbers
+    if numbers == real && c.stats.compact == numbers && c.stats.leading_zero == 0 && numbers > 1 {
+        c.kind = .Date
+        return
+    }
+    if dates * 5 >= real * 4 {
+        c.kind = .Date
+        c.pick_order()
+        return
+    }
+    if numbers * 5 < real * 4 { return }
+    if c.stats.leading_zero > 0 { return }
+    if c.stats.typed == 0 && c.stats.serials == numbers && c.stats.integers == numbers && name_has(c.name, ["date", "data", "fecha", "dia", "day"]) {
+        c.kind = .Date
+        c.serial = true
+        return
+    }
+    c.kind = .Number
+    c.pick_unit()
+    c.pick_decimal(file_decimal)
+}
+
+/// Uses the order the column proves. With no proof, asks.
+pub fn Column.pick_order(mut c: Column) {
+    c.order = if c.stats.month_first > c.stats.day_first { .MonthFirst } else { .DayFirst }
+    c.ask_order = c.stats.undecided > 0 && c.stats.month_first == 0 && c.stats.day_first == 0
+}
+
+pub fn Column.pick_unit(mut c: Column) {
+    let best: u64 = 0
+    for u in 1..6u64 {
+        if c.stats.units[u] > 0 && (best == 0 || c.stats.units[u] > c.stats.units[best]) { best = u }
+    }
+    c.unit = best.to_u8()
+}
+
+pub fn Column.pick_decimal(mut c: Column, file_decimal: u8) {
+    let point = c.stats.point
+    let comma = c.stats.comma
+    if point > 0 || comma > 0 {
+        c.decimal = if comma > point { ',' } else { '.' }
+        return
+    }
+    if c.stats.maybe_point == 0 && c.stats.maybe_comma == 0 {
+        c.decimal = '.'
+        return
+    }
+    if c.stats.maybe_point > 0 && c.stats.maybe_comma > 0 {
+        c.decimal = '.'
+        c.ask_decimal = true
+        return
+    }
+    if file_decimal != 0 {
+        // Another column of the same file proves which mark it uses.
+        c.decimal = file_decimal
+        return
+    }
+    c.decimal = if c.stats.maybe_point > 0 { '.' } else { ',' }
+    c.ask_decimal = true
+}
+
+/// Empties the values so the column can be filled again.
+pub fn Column.reset(mut c: Column, rows: u64) {
+    c.blanks = 0
+    c.bad_count = 0
+    c.bad = []
+    c.codes = []
+    c.dict = Dict.new()
+    c.ints = []
+    c.floats = []
+    c.days = []
+    c.secs = []
+    c.sorted = []
+    c.scale = 0
+    c.is_float = false
+    c.distinct = 0
+    match c.kind {
+        .Text => { c.codes.reserve(rows) },
+        .Number => { c.ints.reserve(rows) },
+        .Date => { c.days.reserve(rows) },
+    }
+}
+
+priv fn Column.reject(mut c: Column, cell: [u8], at: u32) {
+    c.bad_count += 1
+    if c.bad.len() < MAX_BAD_KEPT { c.bad.push(Bad { at, text: show_cell(cell) }) }
+}
+
+/// Appends one trimmed cell in the decided type.
+pub fn Column.add(mut c: Column, cell: [u8], at: u32) {
+    match c.kind {
+        .Text => add_text(mut c, cell),
+        .Number => add_number(mut c, cell, at),
+        .Date => add_date(mut c, cell, at),
+    }
+}
+
+priv fn add_text(mut c: Column, cell: [u8]) {
+    let s: [u8] = if cell.len() > 0 && cell[0] <= 2 { cell[1..cell.len()] } else { cell }
+    if s.len() == 0 {
+        c.blanks += 1
+        c.codes.push(0)
+        return
+    }
+    c.codes.push(c.dict.intern(s))
+}
+
+priv fn push_int(mut c: Column, v: i64) {
+    if c.is_float { c.floats.push(std.f64.NAN) } else { c.ints.push(v) }
+}
+
+priv fn add_number(mut c: Column, cell: [u8], at: u32) {
+    if cell.len() == 0 {
+        c.blanks += 1
+        push_int(mut c, NO_INT)
+        return
+    }
+    let shape = number_shape(cell)
+    // Reais among dollars, or a bare 12 among percentages, would make a wrong total.
+    let other_unit = shape.ok && shape.unit != c.unit && (shape.unit != UNIT_NONE || c.unit == UNIT_PERCENT)
+    if !shape.ok || other_unit {
+        if !shape.ok && is_blank_word(cell) { c.blanks += 1 } else { c.reject(cell, at) }
+        push_int(mut c, NO_INT)
+        return
+    }
+    let d = read_number(cell, c.decimal)
+    if !d.ok {
+        c.reject(cell, at)
+        push_int(mut c, NO_INT)
+        return
+    }
+    if c.is_float {
+        c.floats.push(if d.big { d.approx } else { to_float(d.mant, d.scale) })
+        return
+    }
+    if d.big {
+        make_float(mut c)
+        c.floats.push(d.approx)
+        return
+    }
+    if d.scale > c.scale && !raise_scale(mut c, d.scale) {
+        make_float(mut c)
+        c.floats.push(to_float(d.mant, d.scale))
+        return
+    }
+    let up = c.scale - d.scale
+    if up > 0 {
+        let m = std.i64.checked_mul(d.mant, pow10(up)) catch { _ => NO_INT }
+        if m == NO_INT || m > MAX_EXACT || m < 0 - MAX_EXACT {
+            make_float(mut c)
+            c.floats.push(to_float(d.mant, d.scale))
+            return
+        }
+        c.ints.push(m)
+    } else {
+        c.ints.push(d.mant)
+    }
+}
+
+/// `mant / 10^scale`, correctly rounded for up to 15 digits and within one step beyond that.
+pub fn to_float(mant: i64, scale: u64) -> f64 { mant.to_f64() / pow10(scale).to_f64() }
+
+/// Moves every value to a finer scale. Answers false, changing nothing, when one would not fit.
+priv fn raise_scale(mut c: Column, scale: u64) -> bool {
+    let k = pow10(scale - c.scale)
+    let limit = MAX_EXACT / k
+    for v in c.ints {
+        if v != NO_INT && (v > limit || v < 0 - limit) { return false }
+    }
+    for i in 0..c.ints.len() {
+        let v = c.ints[i]
+        if v != NO_INT { c.ints[i] = v * k }
+    }
+    c.scale = scale
+    true
+}
+
+priv fn make_float(mut c: Column) {
+    let floats: Vec<f64> = Vec.with_capacity(c.ints.len())
+    for v in c.ints { floats.push(if v == NO_INT { std.f64.NAN } else { to_float(v, c.scale) }) }
+    c.floats = floats
+    c.ints = []
+    c.is_float = true
+    c.scale = 0
+}
+
+priv fn push_day(mut c: Column, day: i32, secs: i64) {
+    if secs >= 0 && c.secs.len() == 0 {
+        c.secs.reserve(c.days.len() + 1)
+        for _ in 0..c.days.len() { c.secs.push(0) }
+    }
+    c.days.push(day)
+    if c.secs.len() > 0 || secs >= 0 { c.secs.push(if secs > 0 { secs.to_i32() } else { 0 }) }
+}
+
+priv fn add_date(mut c: Column, cell: [u8], at: u32) {
+    if cell.len() == 0 {
+        c.blanks += 1
+        push_day(mut c, NO_DAY, -1)
+        return
+    }
+    if c.serial && cell[0] != TYPED_DATE {
+        let shape = number_shape(cell)
+        let d = if shape.ok { read_number(cell, c.decimal) } else { Decimal { ok: false, mant: 0, scale: 0, big: false, approx: 0.0 } }
+        if d.ok && !d.big {
+            let unit = pow10(d.scale)
+            let whole = d.mant / unit
+            let part = to_float(d.mant - whole * unit, d.scale)
+            if whole > 0 && whole < 400000 {
+                push_day(mut c, days_from_serial(whole, false).to_i32(), if d.scale > 0 { std.f64.round(part * 86400.0).to_i64() } else { -1 })
+                return
+            }
+        }
+    }
+    let shape = date_shape(cell)
+    if shape.ok {
+        let (fits, day) = resolve_date(shape, c.order)
+        if fits {
+            push_day(mut c, day.to_i32(), shape.secs)
+            return
+        }
+    }
+    if is_blank_word(cell) { c.blanks += 1 } else { c.reject(cell, at) }
+    push_day(mut c, NO_DAY, -1)
+}
+
+pub fn Column.len(c: Column) -> u64 {
+    match c.kind {
+        .Text => c.codes.len(),
+        .Number => if c.is_float { c.floats.len() } else { c.ints.len() },
+        .Date => c.days.len(),
+    }
+}

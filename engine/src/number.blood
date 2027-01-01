@@ -1,0 +1,427 @@
+/// Reading one cell as a number: signs, currencies, percentages, grouping and both decimal marks.
+/// Nothing here guesses. A cell that fits two readings says so, and the column decides.
+namespace dracula
+
+/// Written before a cell whose value came typed from the file (Excel, Parquet): the mark is a point.
+pub const TYPED_NUMBER: u8 = 1
+/// Written before an ISO date that came typed from the file.
+pub const TYPED_DATE: u8 = 2
+
+pub const UNIT_NONE: u8 = 0
+pub const UNIT_PERCENT: u8 = 1
+pub const UNIT_BRL: u8 = 2
+pub const UNIT_USD: u8 = 3
+pub const UNIT_EUR: u8 = 4
+pub const UNIT_GBP: u8 = 5
+/// Two different units in the same cell.
+pub const UNIT_BAD: u8 = 255
+
+/// What one cell says about the decimal mark.
+@derive(Copy, Eq, Show)
+pub enum Mark {
+    /// No separator at all.
+    Silent,
+    Point,
+    Comma,
+    /// `1.234`: one thousand or one and a bit.
+    MaybePoint,
+    /// `1,234`: the same doubt with a comma.
+    MaybeComma,
+}
+
+@derive(Copy, Eq, Show)
+pub struct NumberShape {
+    pub ok: bool,
+    pub mark: Mark,
+    pub unit: u8,
+    /// `007` is a code, not the number seven.
+    pub leading_zero: bool,
+    pub integer: bool,
+    pub typed: bool,
+}
+
+/// A value of `mant / 10^scale`. `big` means the digits did not fit and `approx` holds the value.
+@derive(Copy, Eq, Show)
+pub struct Decimal {
+    pub ok: bool,
+    pub mant: i64,
+    pub scale: u64,
+    pub big: bool,
+    pub approx: f64,
+}
+
+const NO_SHAPE: NumberShape = NumberShape { ok: false, mark: .Silent, unit: 0, leading_zero: false, integer: false, typed: false }
+/// Exact values stay below this, so that the distance between any two of them fits too.
+pub const MAX_EXACT: i64 = 4_000_000_000_000_000_000
+
+const NO_DECIMAL: Decimal = Decimal { ok: false, mant: 0, scale: 0, big: false, approx: 0.0 }
+
+@inline(always)
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline(always)
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Drops spaces, tabs and no-break spaces from both ends.
+pub fn trim_cell(cell: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b: u64 = cell.len()
+    while a < b {
+        let c = cell[a]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            a += 1
+        } else if c == 0xC2 && a + 1 < b && cell[a + 1] == 0xA0 {
+            a += 2
+        } else {
+            break
+        }
+    }
+    while b > a {
+        let c = cell[b - 1]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            b -= 1
+        } else if c == 0xA0 && b - a >= 2 && cell[b - 2] == 0xC2 {
+            b -= 2
+        } else {
+            break
+        }
+    }
+    cell[a..b]
+}
+
+pub fn same_text(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower(a[i]) != b.byte(i) { return false }
+    }
+    true
+}
+
+/// Common ways of writing "nothing here" in a column of numbers or dates.
+pub fn is_blank_word(cell: [u8]) -> bool {
+    let n = cell.len()
+    if n == 0 { return true }
+    if n > 5 { return false }
+    if n == 1 { return cell[0] == '-' || cell[0] == '.' }
+    if n == 2 { return same_text(cell, "na") || same_text(cell, "nd") || same_text(cell, "--") }
+    if n == 3 {
+        // The en dash and the em dash.
+        if cell[0] == 0xE2 && cell[1] == 0x80 && (cell[2] == 0x93 || cell[2] == 0x94) { return true }
+        return same_text(cell, "n/a") || same_text(cell, "n/d") || same_text(cell, "nan") || same_text(cell, "---")
+    }
+    same_text(cell, "null") || same_text(cell, "none") || same_text(cell, "#n/a") || same_text(cell, "(nd)")
+}
+
+/// The unit at the start of `s` and how many bytes it takes.
+priv fn unit_at(s: [u8]) -> (u8, u64) {
+    let n = s.len()
+    if n == 0 { return (UNIT_NONE, 0) }
+    let c = s[0]
+    if c == '%' { return (UNIT_PERCENT, 1) }
+    if c == '$' { return (UNIT_USD, 1) }
+    if n >= 2 && lower(c) == 'r' && s[1] == '$' { return (UNIT_BRL, 2) }
+    if n >= 3 && lower(c) == 'u' && lower(s[1]) == 's' && s[2] == '$' { return (UNIT_USD, 3) }
+    if n >= 3 && c == 0xE2 && s[1] == 0x82 && s[2] == 0xAC { return (UNIT_EUR, 3) }
+    if n >= 2 && c == 0xC2 && s[1] == 0xA3 { return (UNIT_GBP, 2) }
+    if n >= 3 {
+        let code = s[0..3]
+        if same_text(code, "brl") { return (UNIT_BRL, 3) }
+        if same_text(code, "usd") { return (UNIT_USD, 3) }
+        if same_text(code, "eur") { return (UNIT_EUR, 3) }
+        if same_text(code, "gbp") { return (UNIT_GBP, 3) }
+    }
+    (UNIT_NONE, 0)
+}
+
+/// The bytes of a grouping space at the start of `s`: space, no-break space or narrow no-break space.
+@inline(always)
+priv fn group_space(s: [u8], at: u64) -> u64 {
+    let c = s[at]
+    if c == ' ' || c == 0x27 { return 1 }
+    if c == 0xC2 && at + 1 < s.len() && s[at + 1] == 0xA0 { return 2 }
+    if c == 0xE2 && at + 2 < s.len() && s[at + 1] == 0x80 && (s[at + 2] == 0xAF || s[at + 2] == 0x99) { return 3 }
+    0
+}
+
+@derive(Copy)
+priv struct Stripped {
+    priv ok: bool,
+    priv from: u64,
+    priv to: u64,
+    priv negative: bool,
+    priv unit: u8,
+    priv typed: bool,
+}
+
+/// Peels signs, brackets, units and spaces from both ends, leaving only digits and separators.
+priv fn strip(s: [u8]) -> Stripped {
+    let a: u64 = 0
+    let b: u64 = s.len()
+    let negative = false
+    let signs: u64 = 0
+    let unit: u8 = UNIT_NONE
+    let typed = false
+    let open = false
+    if b > 0 && s[0] == TYPED_NUMBER { typed = true; a = 1 }
+    while a < b {
+        let c = s[a]
+        if is_digit(c) || c == '.' || c == ',' { break }
+        if c == '-' || c == '+' {
+            if c == '-' { negative = true }
+            signs += 1
+            a += 1
+        } else if c == 0xE2 && a + 2 < b && s[a + 1] == 0x88 && s[a + 2] == 0x92 {
+            negative = true
+            signs += 1
+            a += 3
+        } else if c == '(' && !open {
+            open = true
+            a += 1
+        } else {
+            let sp = group_space(s, a)
+            if sp > 0 && c != 0x27 {
+                a += sp
+            } else {
+                let (u, used) = unit_at(s[a..b])
+                if used == 0 || unit != UNIT_NONE { return Stripped { ok: false, from: 0, to: 0, negative, unit, typed } }
+                unit = u
+                a += used
+            }
+        }
+    }
+    let closed = false
+    while b > a {
+        let c = s[b - 1]
+        if is_digit(c) || c == '.' || c == ',' { break }
+        if c == ')' && open && !closed {
+            closed = true
+            b -= 1
+        } else if c == '-' {
+            negative = true
+            signs += 1
+            b -= 1
+        } else if c == ' ' {
+            b -= 1
+        } else if c == 0xA0 && b - a >= 2 && s[b - 2] == 0xC2 {
+            b -= 2
+        } else {
+            let hit = false
+            for w in 1..4u64 {
+                if !hit && b - a > w {
+                    let (u, used) = unit_at(s[b - w..b])
+                    if used == w {
+                        // "R$" ends with "$": try the longer unit first.
+                        let longer = b - a > w + 1 && w < 3 && unit_at(s[b - w - 1..b]).1 == w + 1
+                        if !longer {
+                            if unit != UNIT_NONE && unit != u { return Stripped { ok: false, from: 0, to: 0, negative, unit: UNIT_BAD, typed } }
+                            unit = u
+                            b -= w
+                            hit = true
+                        }
+                    }
+                }
+            }
+            if !hit { return Stripped { ok: false, from: 0, to: 0, negative, unit, typed } }
+        }
+    }
+    if open != closed || signs > 1 || (open && signs > 0) || a >= b {
+        return Stripped { ok: false, from: 0, to: 0, negative, unit, typed }
+    }
+    Stripped { ok: true, from: a, to: b, negative: negative || open, unit, typed }
+}
+
+/// Looks at a trimmed cell and says whether it is a number and what it proves about the decimal mark.
+pub fn number_shape(s: [u8]) -> NumberShape {
+    if s.len() == 0 || s.len() > 64 { return NO_SHAPE }
+    let st = strip(s)
+    if !st.ok { return NO_SHAPE }
+    let points: u64 = 0
+    let commas: u64 = 0
+    let digits: u64 = 0
+    let last_mark: u8 = 0
+    let last_at: u64 = 0
+    let before: u64 = 0
+    let after: u64 = 0
+    let first: u8 = 0
+    let spaces: u64 = 0
+    let since_space: u64 = 0
+    let exponent = false
+    let i = st.from
+    while i < st.to {
+        let c = s[i]
+        if is_digit(c) {
+            if digits == 0 { first = c }
+            digits += 1
+            after += 1
+            since_space += 1
+            i += 1
+        } else if c == '.' || c == ',' {
+            // Between two marks there are always two or three digits.
+            if last_mark != 0 && (after < 2 || after > 3) { return NO_SHAPE }
+            if spaces > 0 && since_space != 3 { return NO_SHAPE }
+            if last_mark == 0 { before = after }
+            // The group right before the decimal mark is always complete.
+            if last_mark != 0 && last_mark != c && after != 3 { return NO_SHAPE }
+            if c == '.' { points += 1 } else { commas += 1 }
+            last_mark = c
+            last_at = i
+            after = 0
+            since_space = 0
+            spaces = 0
+            i += 1
+        } else if (c == 'e' || c == 'E') && digits > 0 {
+            if !exponent_ok(s[i + 1..st.to]) { return NO_SHAPE }
+            exponent = true
+            break
+        } else {
+            let sp = group_space(s, i)
+            // A space may group thousands, but only before the decimal mark.
+            if sp == 0 || last_mark != 0 || digits == 0 { return NO_SHAPE }
+            if spaces > 0 && since_space != 3 { return NO_SHAPE }
+            if spaces == 0 && since_space > 3 { return NO_SHAPE }
+            spaces += 1
+            since_space = 0
+            i += sp
+        }
+    }
+    if digits == 0 { return NO_SHAPE }
+    if spaces > 0 && since_space != 3 { return NO_SHAPE }
+    let marks = points + commas
+    let base = NumberShape { ok: true, mark: .Silent, unit: st.unit, leading_zero: false, integer: marks == 0 && !exponent, typed: st.typed }
+    if marks == 0 {
+        return NumberShape { leading_zero: first == '0' && digits > 1 && st.unit == UNIT_NONE && !exponent, ..base }
+    }
+    if st.typed { return NumberShape { mark: .Silent, ..base } }
+    if exponent { return NumberShape { mark: if last_mark == '.' { .Point } else { .Comma }, ..base } }
+    if points > 0 && commas > 0 {
+        // The last mark is the decimal one and must be alone.
+        if last_mark == '.' && points > 1 { return NO_SHAPE }
+        if last_mark == ',' && commas > 1 { return NO_SHAPE }
+        return NumberShape { mark: if last_mark == '.' { .Point } else { .Comma }, ..base }
+    }
+    if marks > 1 {
+        // `1.234.567` can only be grouping, so the decimal mark is the other one.
+        if after != 3 { return NO_SHAPE }
+        return NumberShape { mark: if last_mark == '.' { .Comma } else { .Point }, ..base }
+    }
+    let grouped = after == 3 && before >= 1 && before <= 3 && first != '0' && !had_space(s[st.from..last_at])
+    if grouped { return NumberShape { mark: if last_mark == '.' { .MaybePoint } else { .MaybeComma }, ..base } }
+    NumberShape { mark: if last_mark == '.' { .Point } else { .Comma }, ..base }
+}
+
+priv fn had_space(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        if !is_digit(s[i]) { return true }
+    }
+    false
+}
+
+priv fn exponent_ok(s: [u8]) -> bool {
+    let i: u64 = if s.len() > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+    if i >= s.len() || s.len() - i > 3 { return false }
+    for k in i..s.len() {
+        if !is_digit(s[k]) { return false }
+    }
+    true
+}
+
+const POW10: [i64; 19] = [
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000,
+    100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000,
+    10000000000000000, 100000000000000000, 1000000000000000000,
+]
+
+@inline(always)
+pub fn pow10(n: u64) -> i64 { POW10[n] }
+
+/// Reads a cell whose shape is already known to be a number, with the decimal mark of its column.
+/// `ok` is false when the cell contradicts that mark, such as `1,5` in a column that uses points.
+pub fn read_number(s: [u8], decimal: u8) -> Decimal {
+    let st = strip(s)
+    if !st.ok { return NO_DECIMAL }
+    let mark: u8 = if st.typed { '.' } else { decimal }
+    let mant: u64 = 0
+    let kept: u64 = 0
+    let scale: u64 = 0
+    let dropped = false
+    let in_fraction = false
+    let run: u64 = 0
+    let groups: u64 = 0
+    let exp: i64 = 0
+    let i = st.from
+    while i < st.to {
+        let c = s[i]
+        if is_digit(c) {
+            if kept < 18 {
+                mant = mant * 10 + (c - '0').to_u64()
+                if mant > 0 { kept += 1 }
+                if in_fraction { scale += 1 }
+            } else {
+                dropped = true
+            }
+            run += 1
+            i += 1
+        } else if c == mark {
+            if in_fraction { return NO_DECIMAL }
+            if groups > 0 && run != 3 { return NO_DECIMAL }
+            in_fraction = true
+            run = 0
+            i += 1
+        } else if c == '.' || c == ',' {
+            if in_fraction || run == 0 || run > 3 { return NO_DECIMAL }
+            if groups > 0 && run < 2 { return NO_DECIMAL }
+            groups += 1
+            run = 0
+            i += 1
+        } else if c == 'e' || c == 'E' {
+            let k = i + 1
+            let down = s[k] == '-'
+            if s[k] == '-' || s[k] == '+' { k += 1 }
+            while k < st.to {
+                exp = exp * 10 + (s[k] - '0').to_i64()
+                k += 1
+            }
+            if down { exp = 0 - exp }
+            break
+        } else {
+            i += group_space(s, i)
+            groups += 1
+            run = 0
+        }
+    }
+    if groups > 0 && !in_fraction && run != 3 { return NO_DECIMAL }
+    while scale > 0 && mant % 10 == 0 && !dropped {
+        mant = mant / 10
+        scale -= 1
+    }
+    if mant == 0 && !dropped { return Decimal { ok: true, mant: 0, scale: 0, big: false, approx: 0.0 } }
+    // Move the exponent into the scale while everything still fits.
+    let s2 = scale.to_i64() - exp
+    if !dropped {
+        while s2 < 0 && mant < 100000000000000000 {
+            mant = mant * 10
+            s2 += 1
+        }
+    }
+    if dropped || s2 < 0 || s2 > 18 || mant > 4_000_000_000_000_000_000 {
+        let v = approximate(s[st.from..st.to], mark)
+        return Decimal { ok: v == v, mant: 0, scale: 0, big: true, approx: if st.negative { 0.0 - v } else { v } }
+    }
+    let m = mant.to_i64()
+    Decimal { ok: true, mant: if st.negative { 0 - m } else { m }, scale: s2.to_u64(), big: false, approx: 0.0 }
+}
+
+/// Correctly rounded reading of digits that do not fit in 18 places.
+priv fn approximate(s: [u8], mark: u8) -> f64 {
+    let clean = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        if is_digit(c) || c == 'e' || c == 'E' || c == '-' || c == '+' {
+            clean.push_byte(c)
+        } else if c == mark {
+            clean.push_byte('.')
+        }
+    }
+    let text = clean.to_str() ?? ""
+    std.num.parse_f64(text) ?? std.f64.NAN
+}

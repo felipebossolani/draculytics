@@ -1,0 +1,27 @@
+/// Draculytics engine: reads a table, types it, filters it and answers questions about it.
+/// Freestanding WebAssembly: no capabilities, no imports.
+Package {
+    name: "dracula",
+    toolchain: "0.0.29",
+    caps: [],
+    ffi: Ffi {
+        symbols: [
+            "dq_new",
+            "dq_drop",
+            "dq_push",
+            "dq_open",
+            "dq_sample",
+            "dq_step",
+            "dq_progress",
+            "dq_call",
+            "dq_output_len",
+            "dq_pull",
+        ],
+    },
+    deps: [
+        Dep { name: "csv", source: .Blood },
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "xml", source: .Blood },
+        Dep { name: "snappy", source: .Blood },
+    ],
+}

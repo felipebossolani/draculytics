@@ -1,0 +1,171 @@
+/// Chosen columns packed for the exported page, and read back by the same engine there.
+namespace dracula
+
+pub struct SnapshotError {}
+
+priv fn put_text(mut out: Vec<u8>, s: [u8]) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+/// Integers as distances from the smallest, in as few bytes as they need. 0 is an empty cell.
+priv fn put_ints(mut out: Vec<u8>, xs: Vec<i64>) {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    for x in xs {
+        if x != NO_INT {
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+        }
+    }
+    let span: u64 = if lo > hi { 0 } else { std.i64.cast_unsigned(std.i64.wrapping_sub(hi, lo)) + 1 }
+    let width: u64 = 1
+    while width < 8 && (span >> (width * 8)) != 0 { width += 1 }
+    out.push_u64_le(std.i64.cast_unsigned(if lo > hi { 0 } else { lo }))
+    out.push(width.to_u8())
+    // Column by column of bytes: similar bytes together compress much better.
+    for k in 0..width {
+        for x in xs {
+            let v: u64 = if x == NO_INT { 0 } else { std.i64.cast_unsigned(std.i64.wrapping_sub(x, lo)) + 1 }
+            out.push(((v >> (k * 8)) & 255).to_u8())
+        }
+    }
+}
+
+pub fn write_snapshot(t: Table, picked: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let rows = t.rows.len()
+    out.push_str("DQS1")
+    out.push_u32_le(rows.to_u32())
+    out.push_u32_le(picked.len().to_u32())
+    for p in picked {
+        let c = t.cols[p]
+        put_text(mut out, std.bytes.of_str(c.name).view_of())
+        out.push(match c.kind { .Text => 0u8, .Number => 1u8, .Date => 2u8 })
+        out.push(c.scale.to_u8())
+        out.push(c.unit)
+        out.push(if c.is_float { 1 } else { 0 })
+        out.push(if c.secs.len() > 0 { 1 } else { 0 })
+        out.push_u64_le(c.blanks)
+        out.push_u64_le(c.bad_count)
+        match c.kind {
+            .Text => {
+                put_text(mut out, c.dict.bytes.view_of())
+                out.push_u32_le(c.dict.len().to_u32())
+                for e in c.dict.ends { out.push_u32_le(e) }
+                put_ints(mut out, [x.to_i64() for x in c.codes])
+            },
+            .Number => {
+                if c.is_float {
+                    for k in 0..8u64 { for v in c.floats { out.push(((std.f64.to_bits(v) >> (k * 8)) & 255).to_u8()) } }
+                } else {
+                    put_ints(mut out, c.ints)
+                }
+            },
+            .Date => {
+                put_ints(mut out, [if x == NO_DAY { NO_INT } else { x.to_i64() } for x in c.days])
+                if c.secs.len() > 0 { put_ints(mut out, [x.to_i64() for x in c.secs]) }
+            },
+        }
+    }
+    out
+}
+
+priv struct Take { priv at: u64 }
+
+priv fn take(d: [u8], mut r: Take, n: u64) -> [u8] fails { SnapshotError } {
+    if n > d.len() - r.at { fail SnapshotError {} }
+    let from = r.at
+    r.at += n
+    d[from..from + n]
+}
+
+priv fn take_u32(d: [u8], mut r: Take) -> u64 fails { SnapshotError } { std.bytes.load_u32_le(take(d, mut r, 4)?, 0).to_u64() }
+
+priv fn take_u64(d: [u8], mut r: Take) -> u64 fails { SnapshotError } { std.bytes.load_u64_le(take(d, mut r, 8)?, 0) }
+
+priv fn take_u8(d: [u8], mut r: Take) -> u8 fails { SnapshotError } { take(d, mut r, 1)?[0] }
+
+priv fn take_ints(d: [u8], mut r: Take, rows: u64) -> Vec<i64> fails { SnapshotError } {
+    let lo = std.u64.cast_signed(take_u64(d, mut r)?)
+    let width = take_u8(d, mut r)?.to_u64()
+    if width == 0 || width > 8 { fail SnapshotError {} }
+    let raw = take(d, mut r, rows * width)?
+    let out: Vec<i64> = Vec.with_capacity(rows)
+    for i in 0..rows {
+        let v: u64 = 0
+        for k in 0..width { v = v | (raw[k * rows + i].to_u64() << (k * 8)) }
+        out.push(if v == 0 { NO_INT } else { std.i64.wrapping_add(lo, std.u64.cast_signed(v - 1)) })
+    }
+    out
+}
+
+pub fn read_snapshot(d: [u8]) -> Table fails { SnapshotError } {
+    let r = Take { at: 0 }
+    if !same_text(take(d, mut r, 4)?, "dqs1") { fail SnapshotError {} }
+    let rows = take_u32(d, mut r)?
+    let count = take_u32(d, mut r)?
+    if count == 0 || count > 16384 { fail SnapshotError {} }
+    let t = Table.empty()
+    for _ in 0..count {
+        let n = take_u32(d, mut r)?
+        let name = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(take(d, mut r, n)?.to_vec()))
+        let c = Column.new(move name)
+        let kind = take_u8(d, mut r)?
+        c.kind = if kind == 0 { .Text } else if kind == 1 { .Number } else { .Date }
+        c.scale = std.num.min(take_u8(d, mut r)?.to_u64(), 18)
+        c.unit = std.num.min(take_u8(d, mut r)?, 5)
+        c.is_float = take_u8(d, mut r)? == 1
+        let timed = take_u8(d, mut r)? == 1
+        c.blanks = take_u64(d, mut r)?
+        c.bad_count = take_u64(d, mut r)?
+        if c.blanks > rows || c.bad_count > rows { fail SnapshotError {} }
+        match c.kind {
+            .Text => {
+                let size = take_u32(d, mut r)?
+                let bytes = take(d, mut r, size)?.to_vec()
+                let words = take_u32(d, mut r)?
+                let from: u64 = 0
+                for _ in 0..words {
+                    let to = take_u32(d, mut r)?
+                    if to < from || to > size { fail SnapshotError {} }
+                    let _ = c.dict.intern(bytes.view_range(from, to))
+                    from = to
+                }
+                for x in take_ints(d, mut r, rows)? {
+                    if x != NO_INT && (x < 0 || x.to_u64() > c.dict.len()) { fail SnapshotError {} }
+                    c.codes.push(if x == NO_INT { 0 } else { x.to_u32() })
+                }
+            },
+            .Number => {
+                if c.is_float {
+                    let raw = take(d, mut r, rows * 8)?
+                    for i in 0..rows {
+                        let v: u64 = 0
+                        for k in 0..8u64 { v = v | (raw[k * rows + i].to_u64() << (k * 8)) }
+                        c.floats.push(std.f64.from_bits(v))
+                    }
+                } else {
+                    c.ints = take_ints(d, mut r, rows)?
+                    for x in c.ints { if x != NO_INT && (x > MAX_EXACT || x < 0 - MAX_EXACT) { fail SnapshotError {} } }
+                }
+            },
+            .Date => {
+                for x in take_ints(d, mut r, rows)? {
+                    if x != NO_INT && (x < -400000 || x > 1200000) { fail SnapshotError {} }
+                    c.days.push(if x == NO_INT { NO_DAY } else { x.to_i32() })
+                }
+                if timed {
+                    for x in take_ints(d, mut r, rows)? {
+                        if x < 0 || x > 86399 { fail SnapshotError {} }
+                        c.secs.push(x.to_i32())
+                    }
+                }
+            },
+        }
+        t.cols.push(c)
+    }
+    t.rows = Vec.filled(rows, 0)
+    t.phase = .Ready
+    t
+}

@@ -1,0 +1,18 @@
+{
+  "name": "draculytics",
+  "private": true,
+  "version": "1.0.0",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "bash scripts/build-wasm.sh",
+    "test:engine": "bash scripts/blood.sh test",
+    "test:node": "node --test --test-concurrency=4 tests/node/",
+    "test:web": "playwright test",
+    "bench": "node scripts/bench.mjs"
+  },
+  "devDependencies": {
+    "@duckdb/node-api": "2.0.1-r.2",
+    "@playwright/test": "1.66.1"
+  }
+}

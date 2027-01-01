@@ -1,0 +1,801 @@
+/// Questions: "sum of amount by month where city is Brasov".
+/// A dimension turns a column into numbered buckets; a filter is a set of buckets of a dimension.
+namespace dracula
+
+pub const GRAIN_TEXT: u64 = 0
+pub const GRAIN_YEAR: u64 = 1
+pub const GRAIN_QUARTER: u64 = 2
+pub const GRAIN_MONTH: u64 = 3
+pub const GRAIN_WEEK: u64 = 4
+pub const GRAIN_DAY: u64 = 5
+pub const GRAIN_MONTH_OF_YEAR: u64 = 6
+pub const GRAIN_WEEKDAY: u64 = 7
+pub const GRAIN_HOUR: u64 = 8
+pub const GRAIN_VALUE: u64 = 9
+pub const GRAIN_BIN: u64 = 10
+
+/// A column cut into buckets. Bucket 0 holds rows with no value.
+pub struct Dim {
+    pub col: u64,
+    pub grain: u64,
+    /// Empty for text, whose own codes are used.
+    pub codes: Vec<u32>,
+    /// Buckets without counting bucket 0.
+    pub len: u64,
+    /// Key of bucket 1. Keys go up by `width`.
+    pub base: i64,
+    pub width: i64,
+    /// For bins of columns that are not exact.
+    pub fbase: f64,
+    pub fwidth: f64,
+    /// Keys one by one, when they are not evenly spaced.
+    pub keys: Vec<i64>,
+}
+
+pub struct Filter { pub dim: u64, pub keep: Vec<bool>, pub on: bool }
+
+pub struct Desk {
+    pub dims: Vec<Dim>,
+    pub filters: Vec<Filter>,
+    /// One bit per filter that a row fails.
+    pub fails: Vec<u32>,
+    priv group: Vec<u32>,
+    /// Places of charts whose order does not depend on filters.
+    priv lanes: Vec<Kept>,
+}
+
+priv struct Kept { priv dim: u64, priv col: u64, priv agg: Agg, priv lane: Lane }
+
+pub fn Desk.new() -> Desk { Desk { dims: [], filters: [], fails: [], group: [], lanes: [] } }
+
+@derive(Copy, Eq)
+pub enum Agg { Rows, Sum, Avg, Median, Min, Max, Distinct }
+
+const NOWHERE: u32 = 0xFFFFFFFF
+const FIRST: u32 = 0x80000000
+
+/// Smallest and largest value of a number or date column: exact units for numbers, days for dates.
+pub fn int_range(c: Column) -> Option<(i64, i64)> {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    if c.kind == .Number {
+        for v in c.ints {
+            if v != NO_INT {
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    } else {
+        for d in c.days {
+            if d != NO_DAY {
+                let v = d.to_i64()
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    }
+    if lo > hi { .None } else { .Some((lo, hi)) }
+}
+
+pub fn float_range(c: Column) -> Option<(f64, f64)> {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for v in c.floats {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    if lo > hi { .None } else { .Some((lo, hi)) }
+}
+
+/// Position of a day in its grain, as a number that goes up by one.
+pub fn date_key(day: i64, grain: u64) -> i64 {
+    if grain == GRAIN_DAY { return day }
+    // 1970-01-01 was a Thursday; weeks start on Monday.
+    if grain == GRAIN_WEEK { return std.i64.div_floor(day + 3, 7) }
+    if grain == GRAIN_WEEKDAY { return std.i64.rem_floor(day + 3, 7) + 1 }
+    let (y, m, _) = civil_from_days(day)
+    if grain == GRAIN_YEAR { return y }
+    if grain == GRAIN_QUARTER { return y * 4 + (m - 1) / 3 }
+    if grain == GRAIN_MONTH_OF_YEAR { return m }
+    y * 12 + m - 1
+}
+
+priv fn date_dim(c: Column, col: u64, grain: u64) -> Dim {
+    let codes: Vec<u32> = Vec.with_capacity(c.days.len())
+    if grain == GRAIN_HOUR {
+        for i in 0..c.days.len() {
+            codes.push(if c.days[i] == NO_DAY || c.secs.len() == 0 { 0 } else { (c.secs[i] / 3600).to_u32() + 1 })
+        }
+        return Dim { col, grain, codes, len: 24, base: 0, width: 1, fbase: 0.0, fwidth: 0.0, keys: [] }
+    }
+    let (lo, hi) = int_range(c) ?? (0, 0)
+    let base = if grain == GRAIN_WEEKDAY || grain == GRAIN_MONTH_OF_YEAR { 1 } else { date_key(lo, grain) }
+    let last: i64 = if grain == GRAIN_WEEKDAY { 7 } else if grain == GRAIN_MONTH_OF_YEAR { 12 } else { date_key(hi, grain) }
+    // One lookup per day in range, instead of one calendar calculation per row.
+    let table: Vec<u32> = Vec.with_capacity((hi - lo + 1).to_u64())
+    for day in lo..hi + 1 { table.push((date_key(day, grain) - base + 1).to_u32()) }
+    for d in c.days { codes.push(if d == NO_DAY { 0 } else { table[(d.to_i64() - lo).to_u64()] }) }
+    Dim { col, grain, codes, len: (last - base + 1).to_u64(), base, width: 1, fbase: 0.0, fwidth: 0.0, keys: [] }
+}
+
+/// Up to `limit` distinct values, sorted, or none when there are more.
+pub fn few_values(c: Column, limit: u64) -> Option<Vec<i64>> {
+    if c.is_float { return .None }
+    let seen: Vec<i64> = []
+    let last = NO_INT
+    for v in c.ints {
+        if v != NO_INT && v != last {
+            last = v
+            let a: u64 = 0
+            let b = seen.len()
+            while a < b {
+                let m = (a + b) / 2
+                if seen[m] < v { a = m + 1 } else { b = m }
+            }
+            if a == seen.len() || seen[a] != v {
+                if seen.len() == limit { return .None }
+                let _ = try seen.insert(a, v)
+            }
+        }
+    }
+    .Some(seen)
+}
+
+/// 1, 2 or 5 times a power of ten: bins people can read.
+priv fn nice_width(span: i64, scale: u64, target: i64) -> i64 {
+    let unit = pow10(scale)
+    let w: i64 = 1
+    // Whole numbers for whole steps; finer than one only when the column has decimals.
+    loop {
+        for k in [1i64, 2, 5] {
+            let x = w * k
+            if span / x < target { return x }
+        }
+        if w > 100000000000000000 || unit == 0 { return w }
+        w = w * 10
+    }
+}
+
+priv fn number_dim(c: Column, col: u64, grain: u64) -> Dim {
+    let codes: Vec<u32> = Vec.with_capacity(c.len())
+    if grain == GRAIN_VALUE && !c.is_float {
+        let keys = few_values(c, 1000) ?? []
+        for v in c.ints {
+            if v == NO_INT {
+                codes.push(0)
+            } else {
+                let a: u64 = 0
+                let b = keys.len()
+                while a < b {
+                    let m = (a + b) / 2
+                    if keys[m] < v { a = m + 1 } else { b = m }
+                }
+                codes.push(if a < keys.len() { (a + 1).to_u32() } else { 0 })
+            }
+        }
+        return Dim { col, grain, codes, len: keys.len(), base: 0, width: 0, fbase: 0.0, fwidth: 0.0, keys }
+    }
+    if c.is_float {
+        let (lo, hi) = float_range(c) ?? (0.0, 0.0)
+        let raw = std.num.max((hi - lo) / 20.0, 1.0e-300)
+        let p = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+        let w = if raw <= p { p } else if raw <= 2.0 * p { 2.0 * p } else if raw <= 5.0 * p { 5.0 * p } else { 10.0 * p }
+        let base = std.f64.floor(lo / w)
+        let len = (std.f64.floor(hi / w) - base).to_u64() + 1
+        for v in c.floats {
+            codes.push(if v == v { std.num.min((std.f64.floor(v / w) - base).to_u64() + 1, len).to_u32() } else { 0 })
+        }
+        return Dim { col, grain, codes, len, base: 0, width: 0, fbase: base * w, fwidth: w, keys: [] }
+    }
+    let (lo, hi) = int_range(c) ?? (0, 0)
+    let w = nice_width(hi / 2 - lo / 2, c.scale, 12)
+    let first = std.i64.div_floor(lo, w)
+    for v in c.ints {
+        codes.push(if v == NO_INT { 0 } else { (std.i64.div_floor(v, w) - first + 1).to_u32() })
+    }
+    Dim { col, grain, codes, len: (std.i64.div_floor(hi, w) - first + 1).to_u64(), base: first * w, width: w, fbase: 0.0, fwidth: 0.0, keys: [] }
+}
+
+/// The dimension for a column and grain, built once and kept.
+pub fn Desk.dim(mut d: Desk, cols: Vec<Column>, col: u64, grain: u64) -> u64 {
+    for i in 0..d.dims.len() {
+        if d.dims[i].col == col && d.dims[i].grain == grain { return i }
+    }
+    let made = match cols[col].kind {
+        .Text => Dim { col, grain, codes: [], len: cols[col].dict.len(), base: 0, width: 0, fbase: 0.0, fwidth: 0.0, keys: [] },
+        .Number => number_dim(cols[col], col, grain),
+        .Date => date_dim(cols[col], col, grain),
+    }
+    d.dims.push(made)
+    d.dims.len() - 1
+}
+
+/// True when a grain can be used with a kind of column.
+pub fn grain_fits(kind: Kind, grain: u64) -> bool {
+    match kind {
+        .Text => grain == GRAIN_TEXT,
+        .Number => grain == GRAIN_VALUE || grain == GRAIN_BIN,
+        .Date => grain >= GRAIN_YEAR && grain <= GRAIN_HOUR,
+    }
+}
+
+priv fn dim_codes(d: Dim, cols: Vec<Column>) -> [u32] {
+    if d.grain == GRAIN_TEXT { cols[d.col].codes.view_of() } else { d.codes.view_of() }
+}
+
+/// Forgets everything that depended on a column whose type changed.
+pub fn Desk.clear(mut d: Desk) {
+    d.dims = []
+    d.lanes = []
+    d.filters = []
+    d.fails = []
+}
+
+/// Sets, replaces or, with no buckets, removes the filter in a slot from 0 to 31.
+pub fn Desk.set_filter(mut d: Desk, cols: Vec<Column>, slot: u64, dim: u64, keep: Vec<u64>, rows: u64) {
+    while d.filters.len() <= slot { d.filters.push(Filter { dim: 0, keep: [], on: false }) }
+    let bit = 1u32 << slot.to_u32()
+    if d.fails.len() != rows { d.fails = Vec.filled(rows, 0) }
+    if keep.len() == 0 {
+        if d.filters[slot].on {
+            for f in mut d.fails { f = f & ~bit }
+        }
+        d.filters[slot] = Filter { dim: 0, keep: [], on: false }
+        return
+    }
+    let table: Vec<bool> = Vec.filled(d.dims[dim].len + 1, false)
+    for k in keep { if k < table.len() { table[k] = true } }
+    let codes = dim_codes(d.dims[dim], cols)
+    for i in 0..rows {
+        let f = d.fails[i]
+        d.fails[i] = if table[codes[i].to_u64()] { f & ~bit } else { f | bit }
+    }
+    d.filters[slot] = Filter { dim, keep: table, on: true }
+}
+
+/// Running totals for every group.
+pub struct Totals {
+    /// Rows in the group.
+    pub rows: Vec<u64>,
+    /// Rows with a value in the measured column.
+    pub n: Vec<u64>,
+    /// Exact sums are `hi * 2^32 + lo`.
+    pub lo: Vec<u64>,
+    pub hi: Vec<i64>,
+    /// Sums, medians and ranges of columns that are not exact.
+    pub f: Vec<f64>,
+    priv carry: Vec<f64>,
+    /// Exact minimum, maximum or the two middle values.
+    pub a: Vec<i64>,
+    pub b: Vec<i64>,
+    pub fb: Vec<f64>,
+}
+
+priv fn rows_by_group(group: [u32], groups: u64) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.filled(groups, 0)
+    for g in group { if g != NOWHERE { rows[g.to_u64()] = rows[g.to_u64()] + 1 } }
+    rows
+}
+
+/// Aggregates `c` over groups given row by row.
+pub fn measure(mut c: Column, group: [u32], groups: u64, agg: Agg) -> Totals {
+    let t = Totals { rows: rows_by_group(group, groups), n: [], lo: [], hi: [], f: [], carry: [], a: [], b: [], fb: [] }
+    match agg {
+        .Rows => {},
+        .Sum | .Avg => add_up(mut t, c, group, groups),
+        .Min | .Max => find_ends(mut t, c, group, groups, agg is .Max),
+        .Median => find_middle(mut t, mut c, group, groups),
+        .Distinct => count_distinct(mut t, mut c, group, groups),
+    }
+    t
+}
+
+priv fn add_up(mut t: Totals, c: Column, group: [u32], groups: u64) {
+    t.n = Vec.filled(groups, 0)
+    if c.is_float {
+        t.f = Vec.filled(groups, 0.0)
+        t.carry = Vec.filled(groups, 0.0)
+        for i in 0..group.len() {
+            let v = c.floats[i]
+            if group[i] != NOWHERE && v == v {
+                let g = group[i].to_u64()
+                // Neumaier: keep what each addition loses.
+                let s = t.f[g]
+                let sum = s + v
+                let lost = if std.f64.abs(s) >= std.f64.abs(v) { (s - sum) + v } else { (v - sum) + s }
+                t.carry[g] = t.carry[g] + lost
+                t.f[g] = sum
+                t.n[g] = t.n[g] + 1
+            }
+        }
+        for g in 0..groups { t.f[g] = t.f[g] + t.carry[g] }
+        return
+    }
+    t.lo = Vec.filled(groups, 0)
+    t.hi = Vec.filled(groups, 0)
+    for i in 0..group.len() {
+        let v = c.ints[i]
+        if group[i] != NOWHERE && v != NO_INT {
+            let g = group[i].to_u64()
+            t.lo[g] = t.lo[g] + (std.i64.cast_unsigned(v) & 0xFFFFFFFF)
+            t.hi[g] = t.hi[g] + (v >> 32)
+            t.n[g] = t.n[g] + 1
+        }
+    }
+}
+
+priv fn find_ends(mut t: Totals, c: Column, group: [u32], groups: u64, largest: bool) {
+    t.n = Vec.filled(groups, 0)
+    if c.kind == .Number && c.is_float {
+        t.f = Vec.filled(groups, 0.0)
+        for i in 0..group.len() {
+            let v = c.floats[i]
+            if group[i] != NOWHERE && v == v {
+                let g = group[i].to_u64()
+                if t.n[g] == 0 || (largest && v > t.f[g]) || (!largest && v < t.f[g]) { t.f[g] = v }
+                t.n[g] = t.n[g] + 1
+            }
+        }
+        return
+    }
+    t.a = Vec.filled(groups, 0)
+    for i in 0..group.len() {
+        if group[i] != NOWHERE {
+            let v = int_value(c, i)
+            if v != NO_INT {
+                let g = group[i].to_u64()
+                if t.n[g] == 0 || (largest && v > t.a[g]) || (!largest && v < t.a[g]) { t.a[g] = v }
+                t.n[g] = t.n[g] + 1
+            }
+        }
+    }
+}
+
+/// The value of a row as an integer that sorts like the value: units, days or seconds, text codes.
+@inline(always)
+priv fn int_value(c: Column, i: u64) -> i64 {
+    match c.kind {
+        .Number => c.ints[i],
+        .Date => if c.days[i] == NO_DAY { NO_INT } else if c.secs.len() > 0 { c.days[i].to_i64() * 86400 + c.secs[i].to_i64() } else { c.days[i].to_i64() },
+        .Text => if c.codes[i] == 0 { NO_INT } else { c.codes[i].to_i64() },
+    }
+}
+
+/// Bits of a float in an order that matches its value.
+@inline(always)
+priv fn float_order(v: f64) -> u64 {
+    // Adding zero turns -0 into 0, so both count as one value.
+    let b = std.f64.to_bits(v + 0.0)
+    if (b >> 63) == 1 { ~b } else { b | 0x8000000000000000 }
+}
+
+/// Sorts the rows of a column by value, once. The first row of each distinct value is marked.
+pub fn Column.sort_rows(mut c: Column) {
+    if c.sorted.len() > 0 { return }
+    let keys: Vec<u64> = []
+    let rows: Vec<u32> = []
+    let n = c.len()
+    keys.reserve(n)
+    rows.reserve(n)
+    if c.kind == .Number && c.is_float {
+        for i in 0..n {
+            let v = c.floats[i]
+            if v == v { keys.push(float_order(v)); rows.push(i.to_u32()) }
+        }
+    } else {
+        let lo: i64 = std.i64.MAX
+        for i in 0..n {
+            let v = int_value(c, i)
+            if v != NO_INT && v < lo { lo = v }
+        }
+        for i in 0..n {
+            let v = int_value(c, i)
+            if v != NO_INT { keys.push(std.i64.cast_unsigned(std.i64.wrapping_sub(v, lo))); rows.push(i.to_u32()) }
+        }
+    }
+    radix_sort(mut keys, mut rows)
+    let distinct: u64 = 0
+    for i in 0..rows.len() {
+        if i == 0 || keys[i] != keys[i - 1] {
+            rows[i] = rows[i] | FIRST
+            distinct += 1
+        }
+    }
+    c.sorted = rows
+    c.distinct = distinct
+}
+
+priv fn radix_sort(mut keys: Vec<u64>, mut rows: Vec<u32>) {
+    let n = keys.len()
+    let all: u64 = 0
+    for k in keys { all = all | k }
+    let keys2: Vec<u64> = Vec.filled(n, 0)
+    let rows2: Vec<u32> = Vec.filled(n, 0)
+    let shift: u64 = 0
+    while shift < 64 && (all >> shift) != 0 {
+        let counts: Vec<u64> = Vec.filled(2049, 0)
+        for k in keys {
+            let d = ((k >> shift) & 2047) + 1
+            counts[d] = counts[d] + 1
+        }
+        for d in 1..2049u64 { counts[d] = counts[d] + counts[d - 1] }
+        for i in 0..n {
+            let d = (keys[i] >> shift) & 2047
+            let at = counts[d]
+            counts[d] = at + 1
+            keys2[at] = keys[i]
+            rows2[at] = rows[i]
+        }
+        std.mem.swap(mut keys, mut keys2)
+        std.mem.swap(mut rows, mut rows2)
+        shift += 11
+    }
+}
+
+/// Counts every value of every group: the quickest way when a column has a small range.
+priv fn middle_by_counting(mut t: Totals, c: Column, group: [u32], groups: u64, lo: i64, span: u64) {
+    let counts: Vec<u32> = Vec.filled(groups * span, 0)
+    t.n = Vec.filled(groups, 0)
+    t.a = Vec.filled(groups, 0)
+    t.b = Vec.filled(groups, 0)
+    for i in 0..group.len() {
+        let v = c.ints[i]
+        if group[i] != NOWHERE && v != NO_INT {
+            let at = group[i].to_u64() * span + (v - lo).to_u64()
+            counts[at] = counts[at] + 1
+        }
+    }
+    for g in 0..groups {
+        let n: u64 = 0
+        for k in 0..span { n += counts[g * span + k].to_u64() }
+        t.n[g] = n
+        let seen: u64 = 0
+        for k in 0..span {
+            let m = counts[g * span + k].to_u64()
+            if m > 0 {
+                let first = (n - 1) / 2
+                let second = n / 2
+                if first >= seen && first < seen + m { t.a[g] = lo + k.to_i64() }
+                if second >= seen && second < seen + m { t.b[g] = lo + k.to_i64() }
+                seen += m
+            }
+        }
+    }
+}
+
+/// Smallest key and number of keys a column can hold, when that is known and small.
+priv fn small_range(c: Column, groups: u64, most: u64) -> Option<(i64, u64)> {
+    if c.kind == .Text { return if (c.dict.len() + 1) * groups <= most { .Some((0, c.dict.len() + 1)) } else { .None } }
+    if c.is_float || c.secs.len() > 0 { return .None }
+    let .Some((lo, hi)) = int_range(c) else { return .None }
+    if hi / 2 - lo / 2 > most.to_i64() { return .None }
+    let span = (hi - lo + 1).to_u64()
+    if span * groups <= most { .Some((lo, span)) } else { .None }
+}
+
+priv fn distinct_by_marking(mut t: Totals, c: Column, group: [u32], groups: u64, lo: i64, span: u64) {
+    let seen: Vec<u64> = Vec.filled(groups * span / 64 + 1, 0)
+    t.n = Vec.filled(groups, 0)
+    for i in 0..group.len() {
+        if group[i] != NOWHERE {
+            let v = int_value(c, i)
+            if v != NO_INT {
+                let at = group[i].to_u64() * span + (v - lo).to_u64()
+                let bit = 1u64 << (at & 63)
+                if (seen[at >> 6] & bit) == 0 {
+                    seen[at >> 6] = seen[at >> 6] | bit
+                    t.n[group[i].to_u64()] = t.n[group[i].to_u64()] + 1
+                }
+            }
+        }
+    }
+}
+
+priv fn find_middle(mut t: Totals, mut c: Column, group: [u32], groups: u64) {
+    if c.kind == .Number && small_range(c, groups, 1_000_000) is .Some((lo, span)) { return middle_by_counting(mut t, c, group, groups, lo, span) }
+    c.sort_rows()
+    t.n = Vec.filled(groups, 0)
+    for x in c.sorted {
+        let g = group[(x & ~FIRST).to_u64()]
+        if g != NOWHERE { t.n[g.to_u64()] = t.n[g.to_u64()] + 1 }
+    }
+    let float = c.kind == .Number && c.is_float
+    if float {
+        t.f = Vec.filled(groups, 0.0)
+        t.fb = Vec.filled(groups, 0.0)
+    } else {
+        t.a = Vec.filled(groups, 0)
+        t.b = Vec.filled(groups, 0)
+    }
+    let seen: Vec<u64> = Vec.filled(groups, 0)
+    for x in c.sorted {
+        let i = (x & ~FIRST).to_u64()
+        if group[i] != NOWHERE {
+            let g = group[i].to_u64()
+            let k = seen[g]
+            if k == (t.n[g] - 1) / 2 {
+                if float { t.f[g] = c.floats[i] } else { t.a[g] = int_value(c, i) }
+            }
+            if k == t.n[g] / 2 {
+                if float { t.fb[g] = c.floats[i] } else { t.b[g] = int_value(c, i) }
+            }
+            seen[g] = k + 1
+        }
+    }
+}
+
+priv fn count_distinct(mut t: Totals, mut c: Column, group: [u32], groups: u64) {
+    if small_range(c, groups, 64_000_000) is .Some((lo, span)) { return distinct_by_marking(mut t, c, group, groups, lo, span) }
+    c.sort_rows()
+    t.n = Vec.filled(groups, 0)
+    let last: Vec<u32> = Vec.filled(groups, 0)
+    let id: u32 = 0
+    for x in c.sorted {
+        if (x & FIRST) != 0 { id += 1 }
+        let g = group[(x & ~FIRST).to_u64()]
+        if g != NOWHERE && last[g.to_u64()] != id {
+            last[g.to_u64()] = id
+            t.n[g.to_u64()] = t.n[g.to_u64()] + 1
+        }
+    }
+}
+
+/// The value of a group as a float, for sorting and for averages. Not a number when empty.
+pub fn Totals.float_of(t: Totals, c: Column, g: u64, agg: Agg) -> f64 {
+    match agg {
+        .Rows => t.rows[g].to_f64(),
+        .Distinct => t.n[g].to_f64(),
+        _ => {
+            if t.n[g] == 0 { return std.f64.NAN }
+            match agg {
+                .Sum => if c.is_float { t.f[g] } else { wide_float(t.hi[g], t.lo[g]) / pow10(c.scale).to_f64() },
+                .Avg => (if c.is_float { t.f[g] } else { wide_float(t.hi[g], t.lo[g]) / pow10(c.scale).to_f64() }) / t.n[g].to_f64(),
+                .Median => if c.kind == .Number && c.is_float { t.f[g] / 2.0 + t.fb[g] / 2.0 } else { (t.a[g].to_f64() + t.b[g].to_f64()) / 2.0 / pow10(c.scale).to_f64() },
+                _ => if c.kind == .Number && c.is_float { t.f[g] } else { to_float(t.a[g], c.scale) },
+            }
+        },
+    }
+}
+
+/// `hi * 2^32 + lo` in two's complement over 128 bits.
+priv fn wide(hi: i64, lo: u64) -> (u64, u64) {
+    let (low, carry) = std.u64.carrying_add(lo, std.i64.cast_unsigned(hi) << 32, false)
+    let high = std.i64.cast_unsigned(hi >> 32)
+    (std.u64.wrapping_add(high, if carry { 1 } else { 0 }), low)
+}
+
+/// Sign and size of a 128-bit sum.
+priv fn wide_abs(hi: i64, lo: u64) -> (bool, u64, u64) {
+    let (h, l) = wide(hi, lo)
+    if (h >> 63) == 0 { return (false, h, l) }
+    let nl = std.u64.wrapping_neg(l)
+    (true, std.u64.wrapping_add(~h, if l == 0 { 1 } else { 0 }), nl)
+}
+
+priv fn wide_float(hi: i64, lo: u64) -> f64 {
+    let (neg, h, l) = wide_abs(hi, lo)
+    let v = h.to_f64() * 18446744073709551616.0 + l.to_f64()
+    if neg { 0.0 - v } else { v }
+}
+
+/// Writes `value / 10^scale` in full, with a point.
+pub fn push_decimal(mut out: std.bytes.Bytes, v: i64, scale: u64) {
+    push_wide(mut out, v >> 32, std.i64.cast_unsigned(v) & 0xFFFFFFFF, scale)
+}
+
+pub fn push_wide(mut out: std.bytes.Bytes, hi: i64, lo: u64, scale: u64) {
+    let (neg, h, l) = wide_abs(hi, lo)
+    let digits: Vec<u8> = []
+    let ten = 10u64
+    while h > 0 || l > 0 {
+        let q1 = h / ten
+        let r1 = h % ten
+        let (q0, r0) = std.u64.div_rem_wide(std.u64.Wide { hi: r1, lo: l }, ten) catch { _ => (0u64, 0u64) }
+        digits.push('0' + r0.to_u8())
+        h = q1
+        l = q0
+    }
+    while digits.len() <= scale { digits.push('0') }
+    if neg { out.push_byte('-') }
+    let i = digits.len()
+    let end: u64 = 0
+    while end < scale && digits[end] == '0' { end += 1 }
+    while i > scale {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    if end < scale {
+        out.push_byte('.')
+        while i > end {
+            i -= 1
+            out.push_byte(digits[i])
+        }
+    }
+}
+
+/// Fills `group` with the group of every row, or `NOWHERE` for rows left out by filters.
+/// `skip` has one bit for each filter to ignore, so a chart can keep showing what was not chosen.
+priv fn assign(mut group: Vec<u32>, rows: u64, fails: Vec<u32>, skip: u32, a: [u32], map_a: Vec<u32>, b: [u32], map_b: Vec<u32>, width: u32) {
+    if group.len() != rows { group = Vec.filled(rows, 0) }
+    let mask = ~skip
+    let filtered = fails.len() == rows
+    if b.len() > 0 {
+        for i in 0..rows {
+            group[i] = if filtered && (fails[i] & mask) != 0 { NOWHERE } else { map_a[a[i].to_u64()] * width + map_b[b[i].to_u64()] }
+        }
+        return
+    }
+    if a.len() == 0 {
+        for i in 0..rows { group[i] = if filtered && (fails[i] & mask) != 0 { NOWHERE } else { 0 } }
+        return
+    }
+    if map_a.len() == 0 {
+        for i in 0..rows { group[i] = if filtered && (fails[i] & mask) != 0 { NOWHERE } else { a[i] } }
+        return
+    }
+    for i in 0..rows { group[i] = if filtered && (fails[i] & mask) != 0 { NOWHERE } else { map_a[a[i].to_u64()] } }
+}
+
+pub struct Question {
+    pub agg: Agg,
+    /// Column measured. Not used when counting rows.
+    pub col: u64,
+    pub by: Option<u64>,
+    pub split: Option<u64>,
+    pub limit: u64,
+    pub split_limit: u64,
+    pub skip: u32,
+    /// Groups with fewer rows are merged, for exports without individual data.
+    pub min_rows: u64,
+}
+
+/// Which buckets keep their own place. The rest share one, at the end.
+pub struct Lane {
+    /// Buckets in display order.
+    pub shown: Vec<u64>,
+    /// Bucket to place.
+    pub place: Vec<u32>,
+    /// Buckets merged into the last place.
+    pub merged: u64,
+}
+
+pub fn Lane.width(l: Lane) -> u64 { l.shown.len() + (if l.merged > 0 { 1 } else { 0 }) }
+
+/// Text goes from largest to smallest; everything else keeps its natural order.
+/// While all buckets fit they keep the order they have without filters, so nothing jumps around.
+priv fn choose(d: Dim, t: Totals, c: Column, agg: Agg, limit: u64, min_rows: u64) -> Lane {
+    let shown: Vec<u64> = []
+    let small: Vec<u64> = []
+    let n = d.len + 1
+    for k in 0..n {
+        if d.grain == GRAIN_TEXT || d.grain == GRAIN_VALUE || k == 0 {
+            if t.rows[k] > 0 { if t.rows[k] < min_rows { small.push(k) } else { shown.push(k) } }
+        } else if t.rows[k] > 0 && t.rows[k] < min_rows {
+            small.push(k)
+        } else {
+            shown.push(k)
+        }
+    }
+    let merged: Vec<u64> = small
+    let hidden: u64 = 0
+    for k in merged { hidden += t.rows[k] }
+    if d.grain == GRAIN_TEXT {
+        let keys: Vec<(f64, u64)> = []
+        for k in shown {
+            let v = t.float_of(c, k, agg)
+            keys.push((if v == v { v } else { std.f64.NEG_INFINITY }, k))
+        }
+        keys.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { x.1.cmp(y.1) } }
+        shown = []
+        for i in 0..keys.len() {
+            if i < limit { shown.push(keys[i].1) } else { merged.push(keys[i].1); hidden += t.rows[keys[i].1] }
+        }
+    }
+    // One small group alone in "others" would still be exposed, so it takes the next smallest along.
+    while min_rows > 0 && merged.len() > 0 && hidden < min_rows && shown.len() > 0 {
+        let at: u64 = 0
+        for i in 0..shown.len() { if t.rows[shown[i]] < t.rows[shown[at]] { at = i } }
+        let k = shown[at]
+        hidden += t.rows[k]
+        merged.push(k)
+        shown.retain { x => x != k }
+    }
+    let place: Vec<u32> = Vec.filled(n, shown.len().to_u32())
+    for i in 0..shown.len() { place[shown[i]] = i.to_u32() }
+    Lane { shown, place, merged: merged.len() }
+}
+
+/// The filters to ignore while choosing places: all of them when every bucket fits.
+priv fn steady(d: Dim, q: Question, limit: u64) -> u32 {
+    if q.min_rows == 0 && (d.grain != GRAIN_TEXT || d.len <= limit) { 0xFFFFFFFF } else { q.skip }
+}
+
+pub struct Answer { pub a: Lane, pub b: Lane, pub totals: Totals, pub rows: u64, pub whole: Option<Totals> }
+
+/// Places for the buckets of a dimension, with the totals they came from when those can be used again.
+priv fn Desk.places(mut d: Desk, mut cols: Vec<Column>, rows: u64, q: Question, dim: u64, limit: u64) -> (Lane, Option<Totals>) {
+    let empty: Vec<u32> = []
+    let skip = steady(d.dims[dim], q, limit)
+    let fixed = skip == 0xFFFFFFFF && q.skip != skip
+    if fixed {
+        for k in d.lanes { if k.dim == dim && k.col == q.col && k.agg == q.agg { return (k.lane.clone(), .None) } }
+    }
+    assign(mut d.group, rows, d.fails, skip, dim_codes(d.dims[dim], cols), empty, empty.view_of(), empty, 1)
+    let t = measure(mut cols[q.col], d.group.view_of(), d.dims[dim].len + 1, q.agg)
+    let lane = choose(d.dims[dim], t, cols[q.col], q.agg, limit, q.min_rows)
+    if fixed {
+        d.lanes.push(Kept { dim, col: q.col, agg: q.agg, lane: lane.clone() })
+        return (lane, .None)
+    }
+    (lane, .Some(t))
+}
+
+/// True when the total of two groups follows from the totals of each.
+priv fn adds_up(agg: Agg) -> bool { !(agg is .Median | .Distinct) }
+
+/// Totals of merged groups, without reading the rows again.
+priv fn Totals.merge(t: Totals, place: Vec<u32>, width: u64, agg: Agg) -> Totals {
+    let largest = agg is .Max
+    let o = Totals { rows: Vec.filled(width, 0), n: [], lo: [], hi: [], f: [], carry: [], a: [], b: [], fb: [] }
+    if t.n.len() > 0 { o.n = Vec.filled(width, 0) }
+    if t.lo.len() > 0 { o.lo = Vec.filled(width, 0); o.hi = Vec.filled(width, 0) }
+    if t.f.len() > 0 { o.f = Vec.filled(width, 0.0) }
+    if t.a.len() > 0 { o.a = Vec.filled(width, 0) }
+    let sums = agg is .Sum | .Avg
+    for g in 0..t.rows.len() {
+        if t.rows[g] > 0 {
+            let p = place[g].to_u64()
+            let first = t.n.len() > 0 && o.n[p] == 0
+            o.rows[p] = o.rows[p] + t.rows[g]
+            if t.lo.len() > 0 { o.lo[p] = o.lo[p] + t.lo[g]; o.hi[p] = o.hi[p] + t.hi[g] }
+            if t.f.len() > 0 && t.n[g] > 0 {
+                if sums { o.f[p] = o.f[p] + t.f[g] } else if first || (t.f[g] > o.f[p]) == largest { o.f[p] = t.f[g] }
+            }
+            if t.a.len() > 0 && t.n[g] > 0 { if first || (t.a[g] > o.a[p]) == largest { o.a[p] = t.a[g] } }
+            if t.n.len() > 0 { o.n[p] = o.n[p] + t.n[g] }
+        }
+    }
+    o
+}
+
+/// Answers a question. Merged groups are computed from their rows, so a median of "others" is a median.
+/// The total of all groups is left empty where it cannot be told from the groups.
+pub fn Desk.ask(mut d: Desk, mut cols: Vec<Column>, rows: u64, q: Question) -> Answer {
+    let empty: Vec<u32> = []
+    let none = empty.view_of()
+    let one = Lane { shown: [0], place: [0], merged: 0 }
+    let .Some(da) = q.by else {
+        assign(mut d.group, rows, d.fails, q.skip, none, empty, none, empty, 1)
+        let totals = measure(mut cols[q.col], d.group.view_of(), 1, q.agg)
+        return Answer { a: one.clone(), b: one, rows: totals.rows[0], whole: .None, totals }
+    }
+    let (a, from_a) = d.places(mut cols, rows, q, da, q.limit)
+    let b = one.clone()
+    let totals: Totals = if q.split is .Some(db) {
+        let (lane, _) = d.places(mut cols, rows, q, db, q.split_limit)
+        b = lane
+        assign(mut d.group, rows, d.fails, q.skip, dim_codes(d.dims[da], cols), a.place, dim_codes(d.dims[db], cols), b.place, b.width().to_u32())
+        measure(mut cols[q.col], d.group.view_of(), a.width() * b.width(), q.agg)
+    } else if from_a is .Some(t) && adds_up(q.agg) {
+        t.merge(a.place, a.width(), q.agg)
+    } else {
+        assign(mut d.group, rows, d.fails, q.skip, dim_codes(d.dims[da], cols), a.place, none, empty, 1)
+        measure(mut cols[q.col], d.group.view_of(), a.width(), q.agg)
+    }
+    let kept: u64 = 0
+    for n in totals.rows { kept += n }
+    let whole: Option<Totals> = .None
+    if adds_up(q.agg) {
+        let all: Vec<u32> = Vec.filled(totals.rows.len(), 0)
+        whole = .Some(totals.merge(all, 1, q.agg))
+    }
+    Answer { a, b, totals, rows: kept, whole }
+}
+
+/// Rows that pass every filter.
+pub fn Desk.kept(d: Desk, rows: u64) -> u64 {
+    if d.fails.len() != rows { return rows }
+    let n: u64 = 0
+    for f in d.fails { if f == 0 { n += 1 } }
+    n
+}

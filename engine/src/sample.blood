@@ -1,0 +1,147 @@
+/// The Transylvania Blood Bank: invented visits, the same ones every time.
+/// Hidden in them: a full moon effect, night owls, a week of garlic, a village that never donates
+/// and a donor who is 412 years old.
+namespace dracula
+
+priv struct Dice { priv s: u64 }
+
+@overflow(wrap)
+priv fn roll(mut d: Dice) -> u64 {
+    d.s = d.s + 0x9E3779B97F4A7C15
+    mix(d.s)
+}
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// A number from 0 up to, not including, 1.
+priv fn unit(x: u64) -> f64 { (x >> 11).to_f64() / 9007199254740992.0 }
+
+/// First position whose running weight is above `r` times the total.
+priv fn pick(weights: Vec<f64>, r: f64) -> u64 {
+    let goal = r * weights[weights.len() - 1]
+    let a: u64 = 0
+    let b = weights.len() - 1
+    while a < b {
+        let m = (a + b) / 2
+        if weights[m] <= goal { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+priv fn running(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sum = 0.0
+    for x in xs { sum = sum + x; out.push(sum) }
+    out
+}
+
+const DONORS: u64 = 120000
+const OLD_DONOR: u64 = 1476
+
+const VILLAGES: [str; 14] = [
+    "Cluj-Napoca", "Bra\u{219}ov", "Sibiu", "T\u{e2}rgu Mure\u{219}", "Alba Iulia", "Bistri\u{21b}a", "Sighi\u{219}oara",
+    "Deva", "Media\u{219}", "F\u{103}g\u{103}ra\u{219}", "Turda", "Reghin", "Valea Seac\u{103}", "Bran",
+]
+const VILLAGE_WEIGHT: [f64; 14] = [17.0, 14.0, 11.0, 9.0, 7.0, 6.5, 6.0, 5.0, 4.6, 4.0, 3.8, 3.1, 1.9, 1.6]
+const NEVER: u64 = 12
+
+const TYPES: [str; 8] = ["O+", "A+", "B+", "AB+", "O-", "A-", "B-", "AB-"]
+const TYPE_WEIGHT: [f64; 8] = [28.0, 37.0, 14.0, 7.0, 5.0, 6.0, 2.0, 1.0]
+
+/// Visits by hour. The bank keeps unusual hours.
+const HOUR_WEIGHT: [f64; 24] = [
+    9.0, 8.0, 7.0, 5.5, 4.0, 1.5, 0.3, 0.1, 0.2, 0.4, 0.5, 0.5,
+    0.6, 0.5, 0.5, 0.7, 1.2, 2.5, 5.0, 8.0, 10.0, 11.0, 11.0, 10.0,
+]
+
+/// Day of the lunar cycle, from 1 for the new moon; the full moon falls on 15 and 16.
+pub fn moon_day(day: i64) -> u64 {
+    // New moon of 6 January 2000, 18:14 UTC.
+    let since = day.to_f64() + 0.5 - 10962.7597
+    (std.f64.rem_euclid(since, 29.530588853)).to_u64() + 1
+}
+
+/// Writes the sample as CSV, which then goes through the same reading as any file.
+pub fn write_sample(rows: u64) -> Vec<u8> {
+    let first = days_from_civil(2016, 1, 1)
+    let days = days_from_civil(2026, 1, 1) - first
+    let weight: Vec<f64> = []
+    let sum = 0.0
+    for d in 0..days {
+        let day = first + d
+        let (_, month, date) = civil_from_days(day)
+        let away = std.f64.rem_euclid(day.to_f64() + 0.5 - 10962.7597, 29.530588853) - 14.765
+        let moon = 1.0 + 2.3 * std.f64.exp(0.0 - away * away / 1.7)
+        let season = 1.0 + 0.16 * std.f64.cos((month - 10).to_f64() * 0.5235987755982988)
+        let growth = 1.0 + 0.5 * d.to_f64() / days.to_f64()
+        // The garlic fair: the first week of October.
+        let fair = if month == 10 && date <= 7 { 0.35 } else { 1.0 }
+        let weekend = if date_key(day, GRAIN_WEEKDAY) >= 5 { 1.25 } else { 1.0 }
+        let noise = 0.9 + 0.2 * unit(mix(d.to_u64() + 7))
+        sum = sum + moon * season * growth * fair * weekend * noise
+        weight.push(sum)
+    }
+    let villages = running(VILLAGE_WEIGHT[0..14])
+    let types = running(TYPE_WEIGHT[0..8])
+    let hours = running(HOUR_WEIGHT[0..24])
+    // Visits in order of time: count them per day first.
+    let per_day: Vec<u64> = Vec.filled(days.to_u64(), 0)
+    let dice = Dice { s: 1476 }
+    for _ in 0..rows {
+        let d = pick(weight, unit(roll(mut dice)))
+        per_day[d] = per_day[d] + 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(rows * 64 + 128)
+    out.push_str("visited_at,moon_day,village,blood_type,donor,donor_age,volume_ml\n")
+    let slots: Vec<u64> = []
+    for d in 0..days {
+        let day = first + d
+        let (year, _, _) = civil_from_days(day)
+        let moon = moon_day(day)
+        slots.clear()
+        for _ in 0..per_day[d.to_u64()] {
+            let r = roll(mut dice)
+            slots.push(pick(hours, unit(r)) * 60 + (r & 1023) % 60)
+        }
+        slots.sort_unstable()
+        for i in 0..slots.len() {
+            // The old donor comes once per full moon, first in line after dark.
+            let old = moon == 15 && i + 1 == slots.len()
+            let donor = if old { OLD_DONOR } else { roll(mut dice) % DONORS + 1 }
+            if donor == OLD_DONOR && !old { donor += 1 }
+            let h = mix(donor)
+            let village = if old { 13 } else { pick(villages, unit(h)) }
+            let kind = if old { 7 } else { pick(types, unit(mix(h))) }
+            let age: i64 = if old { 412 } else { year - 1935 - (62.0 * std.f64.sqrt(unit(mix(h + 1)))).to_i64() }
+            let v = roll(mut dice)
+            let volume: u64 = if village == NEVER || (!old && v % 100 < 6) { 0 } else if old { 470 } else { 350 + (v >> 8) % 13 * 10 }
+            write_date(mut out, day, -1)
+            out.push(' ')
+            let clock = slots[i].to_i64()
+            out.push('0' + (clock / 600).to_u8())
+            out.push('0' + (clock / 60 % 10).to_u8())
+            out.push(':')
+            out.push('0' + (clock % 60 / 10).to_u8())
+            out.push('0' + (clock % 10).to_u8())
+            out.push(',')
+            out.push_u64(moon)
+            out.push(',')
+            out.push_str(VILLAGES[village])
+            out.push(',')
+            out.push_str(TYPES[kind])
+            out.push_str(",D")
+            out.push_u64(1000000 + donor)
+            out.push(',')
+            out.push_i64(age)
+            out.push(',')
+            out.push_u64(volume)
+            out.push('\n')
+        }
+    }
+    out
+}

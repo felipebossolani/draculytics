@@ -1,0 +1,310 @@
+/// Reading one cell as a date. `03/04/2025` is reported as undecided; the person decides.
+namespace dracula
+
+/// The order of day and month in a column written as `a/b/year`.
+@derive(Copy, Eq, Show)
+pub enum DayOrder { DayFirst, MonthFirst }
+
+@derive(Copy, Eq, Show)
+pub enum DateForm {
+    /// The year comes first or the month is a word: only one reading.
+    Clear,
+    /// `a/b/year` with both up to 12 and different.
+    Undecided,
+    DayFirst,
+    MonthFirst,
+    /// `a/a/year`: the same day either way.
+    Same,
+    /// Eight digits, `20250403`.
+    Compact,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DateShape {
+    pub ok: bool,
+    pub form: DateForm,
+    pub year: i64,
+    /// For `a/b/year` forms, `a` and `b` as written.
+    pub month: i64,
+    pub day: i64,
+    /// Seconds since midnight, or -1 when the cell has no time.
+    pub secs: i64,
+}
+
+const NO_DATE: DateShape = DateShape { ok: false, form: .Clear, year: 0, month: 0, day: 0, secs: -1 }
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+pub fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Year, month and day of a count of days since 1970-01-01.
+pub fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = std.i64.div_floor(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, d)
+}
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 { return if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+pub fn valid_date(y: i64, m: i64, d: i64) -> bool {
+    y >= 1000 && y <= 3000 && m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m)
+}
+
+/// Reads digits from `at`; returns the value and how many there were.
+@inline(always)
+priv fn digits_at(s: [u8], at: u64) -> (i64, u64) {
+    let v: i64 = 0
+    let n: u64 = 0
+    while at + n < s.len() && is_digit(s[at + n]) && n < 9 {
+        v = v * 10 + (s[at + n] - '0').to_i64()
+        n += 1
+    }
+    (v, n)
+}
+
+/// Month names in English, Portuguese and Spanish: short forms of three or four letters, or in full.
+priv fn month_word(s: [u8]) -> i64 {
+    let n: u64 = 0
+    while n < s.len() && is_letter(s[n]) { n += 1 }
+    if n < 3 { return 0 }
+    let m = month_prefix(s[0..3])
+    if m == 0 || n <= 4 { return m }
+    let word = s[0..n]
+    for i in 0..MONTHS.len() {
+        if same_text(word, MONTHS[i]) { return (i % 12).to_i64() + 1 }
+    }
+    0
+}
+
+const MONTHS: [str; 36] = [
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+    "janeiro", "fevereiro", "mar\u{e7}o", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+]
+
+priv fn month_prefix(w: [u8]) -> i64 {
+    if same_text(w, "jan") || same_text(w, "ene") { return 1 }
+    if same_text(w, "feb") || same_text(w, "fev") { return 2 }
+    if same_text(w, "mar") { return 3 }
+    if same_text(w, "apr") || same_text(w, "abr") { return 4 }
+    if same_text(w, "may") || same_text(w, "mai") { return 5 }
+    if same_text(w, "jun") { return 6 }
+    if same_text(w, "jul") { return 7 }
+    if same_text(w, "aug") || same_text(w, "ago") { return 8 }
+    if same_text(w, "sep") || same_text(w, "set") { return 9 }
+    if same_text(w, "oct") || same_text(w, "out") { return 10 }
+    if same_text(w, "nov") { return 11 }
+    if same_text(w, "dec") || same_text(w, "dez") || same_text(w, "dic") { return 12 }
+    0
+}
+
+@inline(always)
+priv fn is_letter(c: u8) -> bool { let l = lower(c); (l >= 'a' && l <= 'z') || c >= 0x80 }
+
+/// The time after a date: `T10:20`, ` 10:20:30.5`, `10:20 PM`, with an optional zone that is ignored.
+/// Returns seconds, -1 for no time, or -2 for something that is not a time.
+priv fn time_at(s: [u8], from: u64) -> i64 {
+    let n = s.len()
+    let i = from
+    if i >= n { return -1 }
+    if s[i] == 'T' || s[i] == 't' || s[i] == ' ' || s[i] == ',' { i += 1 } else { return -2 }
+    while i < n && s[i] == ' ' { i += 1 }
+    if i >= n { return -1 }
+    let (h, hn) = digits_at(s, i)
+    if hn == 0 || hn > 2 { return -2 }
+    i += hn
+    if i >= n || (s[i] != ':' && s[i] != 'h') { return -2 }
+    i += 1
+    let (m, mn) = digits_at(s, i)
+    if mn != 2 || m > 59 { return -2 }
+    i += mn
+    let sec: i64 = 0
+    if i < n && s[i] == ':' {
+        let (x, xn) = digits_at(s, i + 1)
+        if xn != 2 || x > 60 { return -2 }
+        sec = if x == 60 { 59 } else { x }
+        i += 1 + xn
+        if i < n && (s[i] == '.' || s[i] == ',') {
+            let k = i + 1
+            while k < n && is_digit(s[k]) { k += 1 }
+            i = k
+        }
+    }
+    let hour = h
+    while i < n && s[i] == ' ' { i += 1 }
+    if i < n && (lower(s[i]) == 'a' || lower(s[i]) == 'p') && i + 1 < n {
+        let pm = lower(s[i]) == 'p'
+        let k = i + 1
+        if s[k] == '.' { k += 1 }
+        if k >= n || lower(s[k]) != 'm' || h < 1 || h > 12 { return -2 }
+        k += 1
+        if k < n && s[k] == '.' { k += 1 }
+        hour = (h % 12) + (if pm { 12 } else { 0 })
+        i = k
+    }
+    if hour > 23 { return if hour == 24 && m == 0 && sec == 0 { 0 } else { -2 } }
+    // Zones: Z, UTC, +03:00, -0300.
+    if i < n && (s[i] == 'Z' || s[i] == 'z') { i += 1 }
+    if i + 2 < n && same_text(s[i..i + 3], "utc") { i += 3 }
+    if i < n && (s[i] == '+' || s[i] == '-') {
+        i += 1
+        while i < n && (is_digit(s[i]) || s[i] == ':') { i += 1 }
+    }
+    if i != n { return -2 }
+    hour * 3600 + m * 60 + sec
+}
+
+@inline(always)
+priv fn full_year(y: i64, digits: u64) -> i64 {
+    if digits == 4 { return y }
+    if digits != 2 { return 0 }
+    if y < 70 { 2000 + y } else { 1900 + y }
+}
+
+/// Looks at a trimmed cell and says whether it is a date and which readings it allows.
+pub fn date_shape(cell: [u8]) -> DateShape {
+    let s: [u8] = if cell.len() > 0 && cell[0] == TYPED_DATE { cell[1..cell.len()] } else { cell }
+    let n = s.len()
+    if n < 6 || n > 48 { return NO_DATE }
+    let c0 = s[0]
+    if !is_digit(c0) {
+        if !is_letter(c0) { return NO_DATE }
+        return worded_month_first(s)
+    }
+    let (a, an) = digits_at(s, 0)
+    if an == 8 {
+        if n > 8 && s[8] != 'T' && s[8] != ' ' { return NO_DATE }
+        let y = a / 10000
+        let m = (a / 100) % 100
+        let d = a % 100
+        let t = time_at(s, 8)
+        if t == -2 || y < 1900 || y > 2100 || !valid_date(y, m, d) { return NO_DATE }
+        return DateShape { ok: true, form: .Compact, year: y, month: m, day: d, secs: t }
+    }
+    if an >= n { return NO_DATE }
+    let sep = s[an]
+    if an == 4 {
+        if sep != '-' && sep != '/' && sep != '.' { return NO_DATE }
+        let (m, mn) = digits_at(s, 5)
+        if mn == 0 || mn > 2 { return NO_DATE }
+        let at = 5 + mn
+        if at == n {
+            // `2025-04` is the month of April. `2025.04` is a number.
+            if sep == '.' || mn != 2 || !valid_date(a, m, 1) { return NO_DATE }
+            return DateShape { ok: true, form: .Clear, year: a, month: m, day: 1, secs: -1 }
+        }
+        if s[at] != sep { return NO_DATE }
+        let (d, dn) = digits_at(s, at + 1)
+        if dn == 0 || dn > 2 || !valid_date(a, m, d) { return NO_DATE }
+        let t = time_at(s, at + 1 + dn)
+        if t == -2 { return NO_DATE }
+        return DateShape { ok: true, form: .Clear, year: a, month: m, day: d, secs: t }
+    }
+    if an > 2 { return NO_DATE }
+    // `3 Apr 2025`, `03-abr-25`, `3 de abril de 2025`.
+    let k = an
+    while k < n && (s[k] == ' ' || s[k] == '-' || s[k] == '/' || s[k] == '.') { k += 1 }
+    if k < n && is_letter(s[k]) { return worded_day_first(s, a, k) }
+    if sep != '/' && sep != '-' && sep != '.' { return NO_DATE }
+    let (b, bn) = digits_at(s, an + 1)
+    if bn == 4 && an + 1 + bn == n && sep != '.' {
+        // `04/2025`.
+        if !valid_date(b, a, 1) { return NO_DATE }
+        return DateShape { ok: true, form: .Clear, year: b, month: a, day: 1, secs: -1 }
+    }
+    if bn == 0 || bn > 2 { return NO_DATE }
+    let at = an + 1 + bn
+    if at >= n || s[at] != sep { return NO_DATE }
+    let (y0, yn) = digits_at(s, at + 1)
+    let y = full_year(y0, yn)
+    if y == 0 { return NO_DATE }
+    let t = time_at(s, at + 1 + yn)
+    if t == -2 { return NO_DATE }
+    let day_first = valid_date(y, b, a)
+    let month_first = valid_date(y, a, b)
+    if !day_first && !month_first { return NO_DATE }
+    let form: DateForm = if a == b {
+        .Same
+    } else if day_first && month_first {
+        .Undecided
+    } else if day_first {
+        .DayFirst
+    } else {
+        .MonthFirst
+    }
+    DateShape { ok: true, form, year: y, month: a, day: b, secs: t }
+}
+
+priv fn worded_day_first(s: [u8], day: i64, from: u64) -> DateShape {
+    let k = from
+    if k + 2 < s.len() && same_text(s[k..k + 3], "de ") { k += 3 }
+    let m = month_word(s[k..s.len()])
+    if m == 0 { return NO_DATE }
+    while k < s.len() && (is_letter(s[k]) || s[k] == '.') { k += 1 }
+    while k < s.len() && (s[k] == ' ' || s[k] == '-' || s[k] == '/' || s[k] == ',') { k += 1 }
+    if k + 2 < s.len() && same_text(s[k..k + 3], "de ") { k += 3 }
+    let (y0, yn) = digits_at(s, k)
+    let y = full_year(y0, yn)
+    let t = time_at(s, k + yn)
+    if t == -2 || !valid_date(y, m, day) { return NO_DATE }
+    DateShape { ok: true, form: .Clear, year: y, month: m, day, secs: t }
+}
+
+/// `April 3, 2025` and `Apr 2025`.
+priv fn worded_month_first(s: [u8]) -> DateShape {
+    let m = month_word(s)
+    if m == 0 { return NO_DATE }
+    let k: u64 = 0
+    while k < s.len() && (is_letter(s[k]) || s[k] == '.') { k += 1 }
+    if k > 10 { return NO_DATE }
+    while k < s.len() && (s[k] == ' ' || s[k] == '-' || s[k] == '/') { k += 1 }
+    let (a, an) = digits_at(s, k)
+    if an == 0 { return NO_DATE }
+    k += an
+    if an == 4 || (an == 2 && k == s.len()) {
+        let y = full_year(a, an)
+        if k != s.len() || !valid_date(y, m, 1) { return NO_DATE }
+        return DateShape { ok: true, form: .Clear, year: y, month: m, day: 1, secs: -1 }
+    }
+    if an > 2 { return NO_DATE }
+    while k < s.len() && (s[k] == ' ' || s[k] == ',') { k += 1 }
+    let (y0, yn) = digits_at(s, k)
+    let y = full_year(y0, yn)
+    let t = time_at(s, k + yn)
+    if t == -2 || !valid_date(y, m, a) { return NO_DATE }
+    DateShape { ok: true, form: .Clear, year: y, month: m, day: a, secs: t }
+}
+
+/// Days since 1970 for a shape, given the order chosen for its column. `ok` is false when it does not fit.
+pub fn resolve_date(d: DateShape, order: DayOrder) -> (bool, i64) {
+    match d.form {
+        .Clear | .Compact => (true, days_from_civil(d.year, d.month, d.day)),
+        .Same => (true, days_from_civil(d.year, d.month, d.day)),
+        _ => {
+            let (m, day) = if order == .DayFirst { (d.day, d.month) } else { (d.month, d.day) }
+            if valid_date(d.year, m, day) { (true, days_from_civil(d.year, m, day)) } else { (false, 0) }
+        },
+    }
+}
+
+/// Excel counts days from 1900 and believes that year was a leap year.
+pub fn days_from_serial(serial: i64, from_1904: bool) -> i64 {
+    if from_1904 { return serial - 24107 }
+    if serial < 60 { serial - 25568 } else { serial - 25569 }
+}

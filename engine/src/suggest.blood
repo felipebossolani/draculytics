@@ -1,0 +1,204 @@
+/// The first four charts. Good defaults are the product, so the choice is made from the data:
+/// what can be added up, what it changes with, and by how much.
+namespace dracula
+
+pub struct Suggestion {
+    pub agg: Agg,
+    pub col: u64,
+    pub by: Option<(u64, u64)>,
+    pub split: Option<(u64, u64)>,
+    pub chart: str,
+}
+
+/// Lower-case words of a name, so that `paid` does not contain `id`.
+priv fn has_word(name: str, words: [str]) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    let start: u64 = 0
+    let n = low.len()
+    for i in 0..n + 1 {
+        let cut = i == n || !((low.byte(i) >= 'a' && low.byte(i) <= 'z') || low.byte(i) >= 0x80)
+        if cut {
+            if i > start {
+                let word: view str = low[start..i]
+                for w in words { if word == w { return true } }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn contains_any(name: str, parts: [str]) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for p in parts { if low.contains(p) { return true } }
+    false
+}
+
+/// A number that names something: adding it up means nothing.
+pub fn is_code(c: Column) -> bool {
+    if c.kind != .Number { return false }
+    has_word(c.name, ["id", "code", "codigo", "cod", "cep", "zip", "cpf", "cnpj", "phone", "telefone", "telefono", "lat", "lng", "lon", "latitude", "longitude", "index", "key", "nr", "no", "sku"])
+        || contains_any(c.name, ["c\u{f3}digo", "_id", "postal"])
+}
+
+/// A number that describes one row. Its average says something and its sum does not.
+pub fn is_level(c: Column) -> bool {
+    c.unit == UNIT_PERCENT
+        || contains_any(c.name, ["price", "pre\u{e7}o", "preco", "precio", "rate", "taxa", "tasa", "percent", "pct", "score", "nota", "rating", "temperat"])
+        || has_word(c.name, ["age", "idade", "edad", "year", "ano", "a\u{f1}o", "month", "mes", "day", "dia", "height", "altura", "weight", "peso", "hour", "hora", "avg", "mean", "media", "median"])
+}
+
+priv fn is_amount(c: Column) -> bool {
+    c.unit >= UNIT_BRL
+        || contains_any(c.name, ["amount", "total", "valor", "value", "revenue", "receita", "ingreso", "sales", "vendas", "ventas", "fatur", "importe", "monto", "cost", "custo", "costo", "volume", "volumen", "quant", "qty", "qtd", "cantidad", "units", "unidades", "profit", "lucro", "ganancia", "paid", "pago"])
+}
+
+/// The column worth adding up, or the number of columns when there is none.
+pub fn best_measure(cols: Vec<Column>) -> u64 {
+    let best = cols.len()
+    let score: i64 = 0
+    for i in 0..cols.len() {
+        let c = cols[i]
+        if c.kind == .Number && !is_code(c) {
+            let s: i64 = 2
+            if is_amount(c) { s += 6 }
+            if c.unit >= UNIT_BRL { s += 2 }
+            if c.scale > 0 || c.is_float { s += 1 }
+            if is_level(c) { s -= 4 }
+            // Mostly empty columns make poor totals.
+            if c.blanks * 2 > c.len() { s -= 3 }
+            if few_values(c, 40).is_some() && !is_amount(c) { s -= 2 }
+            if s > score { score = s; best = i }
+        }
+    }
+    best
+}
+
+/// The time step that gives a readable number of points.
+pub fn best_grain(c: Column) -> u64 {
+    let (lo, hi) = int_range(c) ?? (0, 0)
+    let days = hi - lo
+    if days <= 62 { return GRAIN_DAY }
+    if days <= 200 { return GRAIN_WEEK }
+    if days <= 5500 { return GRAIN_MONTH }
+    GRAIN_YEAR
+}
+
+/// How unequal the groups are: the spread of their values over the mean.
+priv fn spread(a: Answer, c: Column, agg: Agg) -> f64 {
+    let n: u64 = 0
+    let sum = 0.0
+    let squares = 0.0
+    for g in 0..a.a.shown.len() {
+        if a.a.shown[g] != 0 {
+            let x = a.totals.float_of(c, g, agg)
+            let v = if x == x { x } else { 0.0 }
+            n += 1
+            sum = sum + v
+            squares = squares + v * v
+        }
+    }
+    if n < 2 || sum == 0.0 { return 0.0 }
+    let mean = sum / n.to_f64()
+    let variance = std.num.max(squares / n.to_f64() - mean * mean, 0.0)
+    std.f64.sqrt(variance) / std.f64.abs(mean)
+}
+
+priv fn question(agg: Agg, col: u64, by: u64) -> Question {
+    Question { agg, col, by: .Some(by), split: .None, limit: 12, split_limit: 6, skip: 0, min_rows: 0 }
+}
+
+/// Up to four charts, the most telling first.
+pub fn suggest(mut d: Desk, mut cols: Vec<Column>, rows: u64) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    let n = cols.len()
+    if n == 0 || rows == 0 { return out }
+    let m = best_measure(cols)
+    let agg: Agg = if m == n { .Rows } else if is_level(cols[m]) { .Avg } else { .Sum }
+    let col = if m == n { 0 } else { m }
+    // Time first: the fullest date column.
+    let date = n
+    for i in 0..n {
+        if cols[i].kind == .Date && cols[i].blanks + cols[i].bad_count < rows {
+            if date == n || cols[i].blanks < cols[date].blanks { date = i }
+        }
+    }
+    if date < n {
+        let grain = best_grain(cols[date])
+        out.push(Suggestion { agg, col, by: .Some((date, grain)), split: .None, chart: "line" })
+    }
+    // Then what changes the result the most.
+    let ranked: Vec<(f64, u64, u64)> = []
+    for i in 0..n {
+        if i != m {
+            let grain: u64 = GRAIN_TEXT
+            let count: u64 = 0
+            if cols[i].kind == .Text {
+                count = cols[i].dict.len()
+            } else if cols[i].kind == .Number && !is_code(cols[i]) {
+                grain = GRAIN_VALUE
+                count = if few_values(cols[i], 40) is .Some(v) { v.len() } else { 0 }
+            }
+            if count >= 2 && count <= 300 && count * 2 <= std.num.max(rows, 8) {
+                let dim = d.dim(cols, i, grain)
+                let a = d.ask(mut cols, rows, question(agg, col, dim))
+                let s = spread(a, cols[col], agg)
+                // Two groups or a very long tail say less than a handful.
+                if count == 2 { s = s * 0.6 }
+                if count > 40 { s = s * 0.5 }
+                ranked.push((s, i, grain))
+            }
+        }
+    }
+    ranked.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { x.1.cmp(y.1) } }
+    // One chart of each kind before a second of the same, so the page is not four ranked lists.
+    let taken: Vec<u64> = []
+    for want in [GRAIN_TEXT, GRAIN_VALUE] {
+        for r in ranked {
+            if r.2 == want && !taken.contains(r.1) && taken.len() < 2 {
+                taken.push(r.1)
+                out.push(Suggestion { agg, col, by: .Some((r.1, r.2)), split: .None, chart: if want == GRAIN_TEXT { "bars" } else { "columns" } })
+                break
+            }
+        }
+    }
+    // Two things at once: hours of the week, or months against the best category.
+    let category = n
+    for r in ranked { if category == n && r.2 == GRAIN_TEXT && cols[r.1].dict.len() <= 40 { category = r.1 } }
+    if date < n && cols[date].secs.len() > 0 {
+        out.push(Suggestion { agg: .Rows, col: 0, by: .Some((date, GRAIN_HOUR)), split: .Some((date, GRAIN_WEEKDAY)), chart: "heat" })
+    } else if date < n && category < n {
+        let (lo, hi) = int_range(cols[date]) ?? (0, 0)
+        let grain = if hi - lo > 200 { GRAIN_MONTH_OF_YEAR } else { GRAIN_WEEKDAY }
+        out.push(Suggestion { agg, col, by: .Some((date, grain)), split: .Some((category, GRAIN_TEXT)), chart: "heat" })
+    } else if ranked.len() >= 2 && category < n {
+        for r in ranked {
+            if r.1 != category && out.len() < 4 && (r.2 == GRAIN_VALUE || cols[r.1].dict.len() <= 40) {
+                out.push(Suggestion { agg, col, by: .Some((r.1, r.2)), split: .Some((category, GRAIN_TEXT)), chart: "heat" })
+                break
+            }
+        }
+    }
+    // Fill what is left with the next best categories, then with the shape of a number.
+    for r in ranked {
+        if out.len() < 4 && !taken.contains(r.1) {
+            taken.push(r.1)
+            out.push(Suggestion { agg, col, by: .Some((r.1, r.2)), split: .None, chart: if r.2 == GRAIN_TEXT { "bars" } else { "columns" } })
+        }
+    }
+    for i in 0..n {
+        if out.len() < 4 && cols[i].kind == .Number && !is_code(cols[i]) && !taken.contains(i) && cols[i].blanks + cols[i].bad_count < rows {
+            taken.push(i)
+            out.push(Suggestion { agg: .Rows, col: 0, by: .Some((i, GRAIN_BIN)), split: .None, chart: "columns" })
+        }
+    }
+    // A list of names, one row each: rank them.
+    for i in 0..n {
+        if out.len() < 4 && cols[i].kind == .Text && !taken.contains(i) && cols[i].dict.len() >= 2 {
+            taken.push(i)
+            out.push(Suggestion { agg, col, by: .Some((i, GRAIN_TEXT)), split: .None, chart: "bars" })
+        }
+    }
+    out.truncate(4)
+    out
+}

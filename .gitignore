@@ -1,0 +1,8 @@
+.blood/
+.notes/
+private-samples/
+node_modules/
+web/engine.wasm
+test-results/
+playwright-report/
+dist/

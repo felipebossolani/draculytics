@@ -1,0 +1,754 @@
+/// WebAssembly surface. Bytes and JSON go in, JSON comes out. Every word a person reads lives in
+/// the web app; the engine answers with codes, keys and numbers.
+namespace dracula
+
+pub const OK: u32 = 0
+pub const ERR_EMPTY: u32 = 1
+pub const ERR_UNKNOWN: u32 = 2
+pub const ERR_OLD_EXCEL: u32 = 3
+pub const ERR_LOCKED: u32 = 4
+pub const ERR_DAMAGED: u32 = 5
+pub const ERR_TOO_LARGE: u32 = 6
+pub const ERR_UNSUPPORTED: u32 = 7
+pub const ERR_REQUEST: u32 = 8
+pub const ERR_NO_TABLE: u32 = 9
+pub const ERR_SESSION: u32 = 10
+
+pub struct Session {
+    priv input: Vec<u8>,
+    priv table: Table,
+    priv desk: Desk,
+    priv out: std.bytes.Bytes,
+    priv format: str,
+    priv encoding: str,
+    priv sheets: Vec<Sheet>,
+    priv sheet: u64,
+    priv nested: Vec<str>,
+}
+
+/// How to open the file. Zero or empty means "find out".
+@derive(std.Json)
+priv struct OpenRequest {
+    sheet: i64 = -1,
+    separator: str = "",
+    header: u64 = 0,
+    keep_totals: bool = false,
+}
+
+@derive(std.Json)
+priv struct Request {
+    op: str = "",
+    agg: str = "rows",
+    col: u64 = 0,
+    by: i64 = -1,
+    grain: u64 = 0,
+    split: i64 = -1,
+    split_grain: u64 = 0,
+    limit: u64 = 12,
+    split_limit: u64 = 6,
+    skip: u64 = 0,
+    min_rows: u64 = 0,
+    slot: u64 = 0,
+    codes: Vec<u64> = [],
+    kind: str = "",
+    decimal: str = "",
+    order: str = "",
+    text: str = "",
+    cols: Vec<u64> = [],
+}
+
+@export("dq_new")
+pub fn dq_new(size: u32) -> u64 {
+    let s = Session {
+        input: Vec.with_capacity(size.to_u64()), table: Table.empty(), desk: Desk.new(), out: std.bytes.Bytes.new(),
+        format: "", encoding: "", sheets: [], sheet: 0, nested: [],
+    }
+    match std.hot.try_box_new(move s) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+@export("dq_drop")
+pub fn dq_drop(handle: u64) { let _ = std.hot.try_box_drop<Session>(handle) }
+
+@export("dq_push")
+pub fn dq_push(handle: u64, chunk: [u8]) -> u32 {
+    std.hot.try_with_box_mut<Session, u32>(handle) { mut s =>
+        s.input.push_bytes(chunk)
+        OK
+    } ?? ERR_SESSION
+}
+
+@export("dq_sample")
+pub fn dq_sample(handle: u64, rows: u32) -> u32 {
+    std.hot.try_with_box_mut<Session, u32>(handle) { mut s =>
+        s.input = write_sample(rows.to_u64())
+        OK
+    } ?? ERR_SESSION
+}
+
+/// Recognizes the file and prepares it. `dq_step` does the reading.
+@export("dq_open")
+pub fn dq_open(handle: u64, options: [u8]) -> u32 {
+    std.hot.try_with_box_mut<Session, u32>(handle) { mut s =>
+        let o = std.json.decode<OpenRequest>(std.bytes.to_str(options) ?? "") catch { _ => return ERR_REQUEST }
+        open(mut s, o)
+    } ?? ERR_SESSION
+}
+
+priv fn starts(d: [u8], with: [u8]) -> bool { d.len() >= with.len() && std.slice.eq(d[0..with.len()], with) }
+
+priv fn open(mut s: Session, o: OpenRequest) -> u32 {
+    s.desk.clear()
+    let separator: u8 = if o.separator.is_empty() { 0 } else { o.separator.byte(0) }
+    let header = std.num.min(o.header, 2).to_u8()
+    // Opening again with other choices: the text is already here.
+    if s.input.len() == 0 && s.table.text.len() > 0 && s.format == "csv" {
+        let text = std.mem.take(mut s.table.text)
+        s.table.begin(move text, false, false, separator, header, o.keep_totals)
+        return if s.table.cols.len() == 0 { ERR_NO_TABLE } else { OK }
+    }
+    let d = s.input.view_of()
+    if d.len() == 0 { return ERR_EMPTY }
+    if starts(d, [0x50, 0x4B, 0x03, 0x04]) { return open_excel(mut s, o, header) }
+    if starts(d, [0x50, 0x41, 0x52, 0x31]) { return open_parquet(mut s) }
+    if starts(d, [0x44, 0x51, 0x53, 0x31]) {
+        s.format = "snapshot"
+        s.table = read_snapshot(d) catch { _ => return ERR_DAMAGED }
+        s.input = []
+        return OK
+    }
+    if starts(d, [0xD0, 0xCF, 0x11, 0xE0]) { return if holds_locked_excel(d) { ERR_LOCKED } else { ERR_OLD_EXCEL } }
+    s.format = "csv"
+    let raw = std.mem.take(mut s.input)
+    let (code, text) = to_utf8(mut s.encoding, move raw)
+    if code != OK { return code }
+    s.table.begin(move text, false, false, separator, header, o.keep_totals)
+    if s.table.cols.len() == 0 { ERR_NO_TABLE } else { OK }
+}
+
+/// Password-protected workbooks are wrapped in the old container, with this stream name in UTF-16.
+priv fn holds_locked_excel(d: [u8]) -> bool {
+    let name = std.bytes.of_str("EncryptedPackage")
+    let wide: Vec<u8> = []
+    for c in name { wide.push(c); wide.push(0) }
+    let end = std.num.min(d.len(), 1_000_000)
+    let i: u64 = 0
+    while i + wide.len() <= end {
+        if d[i] == 'E' && std.slice.eq(d[i..i + wide.len()], wide.view_of()) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn excel_code(e: ExcelError) -> u32 {
+    match e {
+        .NotAWorkbook => ERR_UNKNOWN,
+        .Locked => ERR_LOCKED,
+        .TooLarge => ERR_TOO_LARGE,
+        .Damaged => ERR_DAMAGED,
+    }
+}
+
+priv fn open_excel(mut s: Session, o: OpenRequest, header: u8) -> u32 {
+    s.format = "xlsx"
+    try {
+        let (book, archive) = open_book(s.input.view_of())?
+        let pick: u64 = 0
+        while pick + 1 < book.sheets.len() && book.sheets[pick].hidden { pick += 1 }
+        if o.sheet >= 0 && o.sheet.to_u64() < book.sheets.len() { pick = o.sheet.to_u64() }
+        let text = read_sheet(book, archive, pick)?
+        // A first sheet with no table is often a cover page: take the next one that has rows.
+        while o.sheet < 0 && text.len() < 8 && pick + 1 < book.sheets.len() {
+            pick += 1
+            text = read_sheet(book, archive, pick)?
+        }
+        s.sheet = pick
+        s.sheets = book.sheets.clone()
+        s.table.begin(move text, true, false, 0, header, o.keep_totals)
+        if s.table.cols.len() == 0 { ERR_NO_TABLE } else { OK }
+    } catch { e => excel_code(e) }
+}
+
+priv fn open_parquet(mut s: Session) -> u32 {
+    s.format = "parquet"
+    try {
+        let (text, nested) = read_parquet(s.input.view_of())?
+        s.nested = nested
+        s.input = []
+        s.table.begin(move text, true, true, 0, 1, true)
+        if s.table.cols.len() == 0 { ERR_NO_TABLE } else { OK }
+    } catch {
+        e => match e {
+            .Damaged => ERR_DAMAGED,
+            .Unsupported => ERR_UNSUPPORTED,
+            .TooLarge => ERR_TOO_LARGE,
+        },
+    }
+}
+
+const WINDOWS: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+]
+
+/// Makes the text UTF-8 and records what it was.
+priv fn to_utf8(mut encoding: str, move raw: Vec<u8>) -> (u32, Vec<u8>) {
+    let none: Vec<u8> = []
+    let little = starts(raw.view_of(), [0xFF, 0xFE])
+    if little || starts(raw.view_of(), [0xFE, 0xFF]) {
+        encoding = "UTF-16"
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        let i: u64 = 2
+        while i + 1 < raw.len() {
+            let u: u32 = if little { std.bytes.load_u16_le(raw.view_of(), i).to_u32() } else { std.bytes.load_u16_be(raw.view_of(), i).to_u32() }
+            i += 2
+            if u >= 0xD800 && u < 0xDC00 && i + 1 < raw.len() {
+                let v: u32 = if little { std.bytes.load_u16_le(raw.view_of(), i).to_u32() } else { std.bytes.load_u16_be(raw.view_of(), i).to_u32() }
+                if v >= 0xDC00 && v < 0xE000 {
+                    u = 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00)
+                    i += 2
+                }
+            }
+            if u >= 0xD800 && u < 0xE000 { u = 0xFFFD }
+            let _ = out.push_scalar(u)
+        }
+        return (OK, out)
+    }
+    // Text has no zero bytes. Pictures, PDFs and programs do, early on.
+    let look = std.num.min(raw.len(), 65536)
+    for i in 0..look { if raw[i] == 0 { return (ERR_UNKNOWN, none) } }
+    if starts(raw.view_of(), [0x25, 0x50, 0x44, 0x46]) { return (ERR_UNKNOWN, none) }
+    encoding = "UTF-8"
+    if starts(raw.view_of(), [0xEF, 0xBB, 0xBF]) { raw = raw.view_range(3, raw.len()).to_vec() }
+    if raw.view_of().is_valid_utf8() { return (OK, raw) }
+    encoding = "Windows-1252"
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + raw.len() / 8)
+    for c in raw {
+        if c < 0x80 {
+            out.push(c)
+        } else {
+            let _ = out.push_scalar(if c < 0xA0 { WINDOWS[(c - 0x80).to_u64()] } else { c.to_u32() })
+        }
+    }
+    (OK, out)
+}
+
+/// Reads up to `budget` rows. Answers 1 while there is more to read.
+@export("dq_step")
+pub fn dq_step(handle: u64, budget: u32) -> u32 {
+    std.hot.try_with_box_mut<Session, u32>(handle) { mut s => if s.table.step(budget.to_u64()) { 1u32 } else { 0u32 } } ?? 0
+}
+
+/// Thousandths of the reading done.
+@export("dq_progress")
+pub fn dq_progress(handle: u64) -> u32 {
+    std.hot.try_with_box<Session, u32>(handle) { s => s.table.progress().to_u32() } ?? 0
+}
+
+@export("dq_output_len")
+pub fn dq_output_len(handle: u64) -> u32 {
+    std.hot.try_with_box<Session, u32>(handle) { s => s.out.len().to_u32() } ?? 0
+}
+
+@export("dq_pull")
+pub fn dq_pull(handle: u64, from: u32, mut into: [u8]) -> u32 {
+    // Taken out and put back: a box callback may not write to the caller's buffer.
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0 }
+    let at = std.num.min<u64>(from.to_u64(), s.out.len())
+    let n = std.num.min<u64>(into.len(), s.out.len() - at)
+    let copied = std.slice.copy_bytes(mut into, s.out.view_range(at, at + n)).to_u32()
+    let _ = std.hot.try_box_put<Session>(handle, move s)
+    copied
+}
+
+/// Runs one request written in JSON. The answer waits in the output.
+@export("dq_call")
+pub fn dq_call(handle: u64, request: [u8]) -> u32 {
+    std.hot.try_with_box_mut<Session, u32>(handle) { mut s =>
+        let r = std.json.decode<Request>(std.bytes.to_str(request) ?? "") catch { _ => return ERR_REQUEST }
+        s.out.clear()
+        run(mut s, r)
+    } ?? ERR_SESSION
+}
+
+priv fn run(mut s: Session, r: Request) -> u32 {
+    if !(s.table.phase is .Ready) { return ERR_REQUEST }
+    let n = s.table.cols.len()
+    if r.col >= n || r.by >= n.to_i64() || r.split >= n.to_i64() { return ERR_REQUEST }
+    match r.op {
+        "profile" => profile(mut s),
+        "suggest" => write_suggestions(mut s),
+        "ask" => return answer(mut s, r),
+        "filter" => return filter(mut s, r),
+        "fix" => return fix(mut s, r),
+        "values" => return list_values(mut s, r),
+        "bad" => list_bad(mut s, r.col),
+        "preview" => preview(mut s, std.num.min(r.limit, 200)),
+        "text" => s.out.push_bytes(s.table.text.view_of()),
+        "snapshot" => {
+            for c in r.cols { if c >= n { return ERR_REQUEST } }
+            s.out = std.bytes.Bytes.from_vec(write_snapshot(s.table, r.cols))
+        },
+        _ => return ERR_REQUEST,
+    }
+    OK
+}
+
+/// Small helpers for writing JSON by hand, where the shape is flat and the volume is not.
+priv fn key(mut o: std.bytes.Bytes, name: str) {
+    if o.len() > 0 {
+        let last = o.byte(o.len() - 1)
+        if last != '{' && last != '[' && last != ',' { o.push_byte(',') }
+    }
+    o.push_byte('"')
+    o.push_str(name)
+    o.push_str("\":")
+}
+
+priv fn put_int(mut o: std.bytes.Bytes, name: str, v: u64) { key(mut o, name); o.push_u64(v) }
+
+priv fn put_bool(mut o: std.bytes.Bytes, name: str, v: bool) { key(mut o, name); o.push_str(if v { "true" } else { "false" }) }
+
+priv fn put_str(mut o: std.bytes.Bytes, name: str, v: str) { key(mut o, name); std.json.push_str(mut o, v) }
+
+priv fn put_float(mut o: std.bytes.Bytes, v: f64) {
+    if std.f64.is_finite(v) { o.push_str("$v") } else { o.push_str("null") }
+}
+
+/// Exact numbers travel as text so that no digit is lost on the way.
+priv fn put_exact(mut o: std.bytes.Bytes, v: i64, scale: u64) {
+    o.push_byte('"')
+    push_decimal(mut o, v, scale)
+    o.push_byte('"')
+}
+
+/// Distinct values of a number or date column when they are close together, or 0 for "many".
+priv fn count_values(c: Column) -> u64 {
+    if c.kind == .Text { return c.dict.len() }
+    if c.is_float { return 0 }
+    let (lo, hi) = int_range(c) ?? (0, 0)
+    if hi / 2 - lo / 2 > 2_000_000 { return 0 }
+    let seen: Vec<bool> = Vec.filled((hi - lo + 1).to_u64(), false)
+    if c.kind == .Number {
+        for v in c.ints { if v != NO_INT { seen[(v - lo).to_u64()] = true } }
+    } else {
+        for v in c.days { if v != NO_DAY { seen[(v.to_i64() - lo).to_u64()] = true } }
+    }
+    seen.count { x => x }
+}
+
+priv fn put_day(mut o: std.bytes.Bytes, day: i64) {
+    let b: Vec<u8> = []
+    write_date(mut b, day, -1)
+    o.push_byte('"')
+    o.push_bytes(b.view_of())
+    o.push_byte('"')
+}
+
+priv fn put_column(mut o: std.bytes.Bytes, c: Column) {
+    o.push_byte('{')
+    put_str(mut o, "name", c.name)
+    put_str(mut o, "kind", match c.kind { .Text => "text", .Number => "number", .Date => "date" })
+    put_int(mut o, "blanks", c.blanks)
+    put_int(mut o, "bad", c.bad_count)
+    put_int(mut o, "distinct", count_values(c))
+    put_int(mut o, "unit", c.unit.to_u64())
+    put_int(mut o, "scale", c.scale)
+    put_bool(mut o, "exact", !c.is_float)
+    put_bool(mut o, "timed", c.secs.len() > 0)
+    put_bool(mut o, "code", is_code(c))
+    put_bool(mut o, "level", is_level(c))
+    put_bool(mut o, "few", c.kind == .Number && few_values(c, 40).is_some())
+    put_bool(mut o, "fixed", c.fixed)
+    put_str(mut o, "decimal", if c.decimal == ',' { "," } else { "." })
+    put_str(mut o, "order", if c.order == .MonthFirst { "mdy" } else { "dmy" })
+    put_str(mut o, "ask", if c.ask_order && !c.fixed { "order" } else if c.ask_decimal && !c.fixed { "decimal" } else { "" })
+    put_str(mut o, "example", c.stats.example)
+    match c.kind {
+        .Text => {
+            // The three most common texts.
+            let counts: Vec<u32> = Vec.filled(c.dict.len() + 1, 0)
+            for x in c.codes { counts[x.to_u64()] = counts[x.to_u64()] + 1 }
+            key(mut o, "top")
+            o.push_byte('[')
+            for i in 0..std.num.min(3, c.dict.len()) {
+                let best: u64 = 1
+                for k in 1..counts.len() { if counts[k] > counts[best] { best = k } }
+                if i > 0 { o.push_byte(',') }
+                std.json.push_str(mut o, show_cell(c.dict.text(best)))
+                counts[best] = 0
+            }
+            o.push_byte(']')
+        },
+        .Number => {
+            if c.is_float {
+                if float_range(c) is .Some((lo, hi)) {
+                    key(mut o, "min")
+                    put_float(mut o, lo)
+                    key(mut o, "max")
+                    put_float(mut o, hi)
+                }
+            } else if int_range(c) is .Some((lo, hi)) {
+                key(mut o, "min")
+                put_exact(mut o, lo, c.scale)
+                key(mut o, "max")
+                put_exact(mut o, hi, c.scale)
+            }
+        },
+        .Date => {
+            if int_range(c) is .Some((lo, hi)) {
+                key(mut o, "min")
+                put_day(mut o, lo)
+                key(mut o, "max")
+                put_day(mut o, hi)
+                put_int(mut o, "grain", best_grain(c))
+            }
+        },
+    }
+    o.push_byte('}')
+}
+
+priv fn profile(mut s: Session) {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_int(mut o, "rows", s.table.rows.len())
+    put_int(mut o, "kept", s.desk.kept(s.table.rows.len()))
+    put_str(mut o, "format", s.format)
+    put_str(mut o, "encoding", s.encoding)
+    put_str(mut o, "separator", if s.format == "csv" { show_cell([s.table.opts.delimiter]) } else { "" })
+    put_str(mut o, "title", s.table.title)
+    put_int(mut o, "titles", s.table.titles)
+    put_int(mut o, "blankRows", s.table.blank_rows)
+    put_int(mut o, "wideRows", s.table.wide_rows)
+    put_int(mut o, "wideLine", if s.table.wide_rows > 0 { s.table.line_of(s.table.first_wide) } else { 0 })
+    put_int(mut o, "notes", s.table.notes)
+    put_bool(mut o, "header", s.table.has_header)
+    put_bool(mut o, "keepTotals", s.table.keep_totals)
+    put_bool(mut o, "quotesOff", s.table.quotes_off)
+    put_int(mut o, "measure", best_measure(s.table.cols))
+    put_int(mut o, "totalRows", s.table.totals.len())
+    key(mut o, "totals")
+    o.push_byte('[')
+    for i in 0..std.num.min(s.table.totals.len(), 5) {
+        if i > 0 { o.push_byte(',') }
+        o.push_byte('{')
+        put_int(mut o, "line", s.table.line_of(s.table.totals[i].at))
+        put_str(mut o, "label", s.table.totals[i].label)
+        o.push_byte('}')
+    }
+    o.push_byte(']')
+    put_int(mut o, "sheet", s.sheet)
+    key(mut o, "sheets")
+    o.push_byte('[')
+    for i in 0..s.sheets.len() {
+        if i > 0 { o.push_byte(',') }
+        std.json.push_str(mut o, s.sheets[i].name)
+    }
+    o.push_byte(']')
+    key(mut o, "nested")
+    o.push_byte('[')
+    for i in 0..s.nested.len() {
+        if i > 0 { o.push_byte(',') }
+        std.json.push_str(mut o, s.nested[i])
+    }
+    o.push_byte(']')
+    key(mut o, "columns")
+    o.push_byte('[')
+    for i in 0..s.table.cols.len() {
+        if i > 0 { o.push_byte(',') }
+        put_column(mut o, s.table.cols[i])
+    }
+    o.push_str("]}")
+    s.out = o
+}
+
+priv fn agg_name(a: Agg) -> str {
+    match a { .Rows => "rows", .Sum => "sum", .Avg => "avg", .Median => "median", .Min => "min", .Max => "max", .Distinct => "distinct" }
+}
+
+priv fn agg_of(name: str) -> Option<Agg> {
+    match name {
+        "rows" => .Some(.Rows),
+        "sum" => .Some(.Sum),
+        "avg" => .Some(.Avg),
+        "median" => .Some(.Median),
+        "min" => .Some(.Min),
+        "max" => .Some(.Max),
+        "distinct" => .Some(.Distinct),
+        _ => .None,
+    }
+}
+
+priv fn write_suggestions(mut s: Session) {
+    let list = suggest(mut s.desk, mut s.table.cols, s.table.rows.len())
+    let o = std.bytes.Bytes.new()
+    o.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_byte('{')
+        put_str(mut o, "agg", agg_name(list[i].agg))
+        put_int(mut o, "col", list[i].col)
+        if list[i].by is .Some((c, g)) {
+            put_int(mut o, "by", c)
+            put_int(mut o, "grain", g)
+        }
+        if list[i].split is .Some((c, g)) {
+            put_int(mut o, "split", c)
+            put_int(mut o, "split_grain", g)
+        }
+        put_str(mut o, "chart", list[i].chart)
+        o.push_byte('}')
+    }
+    o.push_byte(']')
+    s.out = o
+}
+
+/// The value of a group. Sums, ends and exact medians keep every digit.
+priv fn put_value(mut o: std.bytes.Bytes, t: Totals, c: Column, g: u64, agg: Agg) {
+    match agg {
+        .Rows => { o.push_u64(t.rows[g]); return },
+        .Distinct => { o.push_u64(t.n[g]); return },
+        _ => {},
+    }
+    if t.n[g] == 0 {
+        o.push_str("null")
+        return
+    }
+    if c.kind == .Date {
+        // Days, or seconds for columns with a time. The middle of two dates is the earlier one.
+        let per_day: i64 = if c.secs.len() > 0 { 86400 } else { 1 }
+        put_day(mut o, std.i64.div_floor(t.a[g], per_day))
+        return
+    }
+    if c.is_float || agg is .Avg {
+        put_float(mut o, t.float_of(c, g, agg))
+        return
+    }
+    o.push_byte('"')
+    match agg {
+        .Sum => push_wide(mut o, t.hi[g], t.lo[g], c.scale),
+        .Median => {
+            // Half of a sum of two: exact with one more decimal place.
+            let hi = (t.a[g] >> 32) * 5 + (t.b[g] >> 32) * 5
+            let lo = (std.i64.cast_unsigned(t.a[g]) & 0xFFFFFFFF) * 5 + (std.i64.cast_unsigned(t.b[g]) & 0xFFFFFFFF) * 5
+            push_wide(mut o, hi, lo, c.scale + 1)
+        },
+        _ => push_decimal(mut o, t.a[g], c.scale),
+    }
+    o.push_byte('"')
+}
+
+/// The key of a bucket: text, a number, or a position in time that the web app turns into words.
+priv fn put_key(mut o: std.bytes.Bytes, d: Dim, c: Column, bucket: u64) {
+    if bucket == 0 {
+        o.push_str("null")
+    } else if d.grain == GRAIN_TEXT {
+        std.json.push_str_bytes(mut o, c.dict.text(bucket))
+    } else if d.grain == GRAIN_VALUE {
+        put_exact(mut o, d.keys[bucket - 1], c.scale)
+    } else if d.grain == GRAIN_BIN {
+        if c.is_float { put_float(mut o, d.fbase + (bucket - 1).to_f64() * d.fwidth) } else { put_exact(mut o, d.base + (bucket - 1).to_i64() * d.width, c.scale) }
+    } else {
+        o.push_i64(d.base + (bucket - 1).to_i64())
+    }
+}
+
+priv fn put_lane(mut o: std.bytes.Bytes, name: str, l: Lane, d: Dim, c: Column) {
+    key(mut o, name)
+    o.push_byte('{')
+    key(mut o, "keys")
+    o.push_byte('[')
+    for i in 0..l.shown.len() {
+        if i > 0 { o.push_byte(',') }
+        put_key(mut o, d, c, l.shown[i])
+    }
+    o.push_byte(']')
+    key(mut o, "codes")
+    o.push_byte('[')
+    for i in 0..l.shown.len() {
+        if i > 0 { o.push_byte(',') }
+        o.push_u64(l.shown[i])
+    }
+    o.push_byte(']')
+    put_int(mut o, "merged", l.merged)
+    if d.grain == GRAIN_BIN {
+        key(mut o, "width")
+        if c.is_float { put_float(mut o, d.fwidth) } else { put_exact(mut o, d.width, c.scale) }
+    }
+    o.push_byte('}')
+}
+
+/// A dimension that fits its column and does not explode, or none.
+priv fn dim_for(mut s: Session, col: i64, grain: u64) -> Option<u64> {
+    if col < 0 { return .None }
+    let c = col.to_u64()
+    if !grain_fits(s.table.cols[c].kind, grain) { return .None }
+    .Some(s.desk.dim(s.table.cols, c, grain))
+}
+
+priv fn answer(mut s: Session, r: Request) -> u32 {
+    let .Some(agg) = agg_of(r.agg) else { return ERR_REQUEST }
+    let kind = s.table.cols[r.col].kind
+    let numeric = agg is .Sum | .Avg | .Median
+    if (numeric && kind != .Number) || (agg is .Min | .Max && kind == .Text) { return ERR_REQUEST }
+    let by = dim_for(mut s, r.by, r.grain)
+    if r.by >= 0 && by.is_none() { return ERR_REQUEST }
+    let split: Option<u64> = if by.is_some() { dim_for(mut s, r.split, r.split_grain) } else { .None }
+    if r.split >= 0 && split.is_none() { return ERR_REQUEST }
+    let q = Question {
+        agg, col: r.col, by, split, limit: std.num.clamp(r.limit, 1, 1000), split_limit: std.num.clamp(r.split_limit, 1, 60),
+        skip: (r.skip & 0xFFFFFFFF).to_u32(), min_rows: r.min_rows,
+    }
+    let a = s.desk.ask(mut s.table.cols, s.table.rows.len(), q)
+    let c = s.table.cols[r.col]
+    let o = std.bytes.Bytes.new()
+    o.push_byte('{')
+    put_int(mut o, "rows", a.rows)
+    key(mut o, "whole")
+    if a.whole is .Some(w) { put_value(mut o, w, c, 0, agg) } else { o.push_str("null") }
+    if by is .Some(d) { put_lane(mut o, "a", a.a, s.desk.dims[d], s.table.cols[s.desk.dims[d].col]) }
+    if split is .Some(d) { put_lane(mut o, "b", a.b, s.desk.dims[d], s.table.cols[s.desk.dims[d].col]) }
+    let groups = a.a.width() * (if split.is_some() { a.b.width() } else { 1 })
+    key(mut o, "values")
+    o.push_byte('[')
+    for g in 0..groups {
+        if g > 0 { o.push_byte(',') }
+        // A cell of few rows would describe people, not a group.
+        if r.min_rows > 0 && a.totals.rows[g] < r.min_rows { o.push_str("null") } else { put_value(mut o, a.totals, c, g, agg) }
+    }
+    o.push_byte(']')
+    key(mut o, "counts")
+    o.push_byte('[')
+    for g in 0..groups {
+        if g > 0 { o.push_byte(',') }
+        if r.min_rows > 0 && a.totals.rows[g] < r.min_rows { o.push_str("null") } else { o.push_u64(a.totals.rows[g]) }
+    }
+    o.push_str("]}")
+    s.out = o
+    OK
+}
+
+priv fn filter(mut s: Session, r: Request) -> u32 {
+    if r.slot > 31 { return ERR_REQUEST }
+    let rows = s.table.rows.len()
+    let dim: u64 = 0
+    if r.codes.len() > 0 {
+        let .Some(d) = dim_for(mut s, r.col.to_i64(), r.grain) else { return ERR_REQUEST }
+        dim = d
+    }
+    s.desk.set_filter(s.table.cols, r.slot, dim, r.codes, rows)
+    s.out.push_byte('{')
+    put_int(mut s.out, "kept", s.desk.kept(rows))
+    s.out.push_byte('}')
+    OK
+}
+
+/// Changes what a column is, by hand, and reads it again from the file.
+priv fn fix(mut s: Session, r: Request) -> u32 {
+    if s.table.text.len() == 0 { return ERR_REQUEST }
+    let kind: Kind = match r.kind {
+        "text" => .Text,
+        "number" => .Number,
+        "date" => .Date,
+        _ => return ERR_REQUEST,
+    }
+    if kind == .Number {
+        s.table.cols[r.col].pick_unit()
+        s.table.cols[r.col].pick_decimal(0)
+    }
+    if kind == .Date {
+        s.table.cols[r.col].pick_order()
+        // Numbers read as dates by hand are Excel's day counts, unless they spell the date.
+        s.table.cols[r.col].serial = s.table.cols[r.col].stats.numbers > s.table.cols[r.col].stats.dates && s.table.cols[r.col].stats.compact < s.table.cols[r.col].stats.numbers
+    }
+    s.table.cols[r.col].kind = kind
+    s.table.cols[r.col].fixed = true
+    if r.decimal == "," { s.table.cols[r.col].decimal = ',' }
+    if r.decimal == "." { s.table.cols[r.col].decimal = '.' }
+    if r.order == "mdy" { s.table.cols[r.col].order = .MonthFirst }
+    if r.order == "dmy" { s.table.cols[r.col].order = .DayFirst }
+    s.table.reread(r.col)
+    s.desk.clear()
+    OK
+}
+
+/// Buckets of a column whose text contains `text`, most rows first, for choosing a filter.
+priv fn list_values(mut s: Session, r: Request) -> u32 {
+    let .Some(d) = dim_for(mut s, r.col.to_i64(), r.grain) else { return ERR_REQUEST }
+    let rows = s.table.rows.len()
+    let q = Question { agg: .Rows, col: r.col, by: .Some(d), split: .None, limit: 1_000_000_000, split_limit: 1, skip: 0xFFFFFFFF, min_rows: 0 }
+    let a = s.desk.ask(mut s.table.cols, rows, q)
+    let c = s.table.cols[r.col]
+    let want = std.text.ascii_lower_str(r.text)
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"values\":[")
+    let found: u64 = 0
+    for i in 0..a.a.shown.len() {
+        let bucket = a.a.shown[i]
+        let hit = want.is_empty() || bucket > 0 && c.kind == .Text && std.text.ascii_lower_str(std.bytes.to_str(c.dict.text(bucket)) ?? "").contains(want)
+        if hit && a.totals.rows[i] > 0 {
+            if found < r.limit {
+                if found > 0 { o.push_byte(',') }
+                o.push_byte('{')
+                put_int(mut o, "code", bucket)
+                key(mut o, "key")
+                put_key(mut o, s.desk.dims[d], c, bucket)
+                put_int(mut o, "rows", a.totals.rows[i])
+                o.push_byte('}')
+            }
+            found += 1
+        }
+    }
+    o.push_byte(']')
+    put_int(mut o, "found", found)
+    o.push_byte('}')
+    s.out = o
+    OK
+}
+
+priv fn list_bad(mut s: Session, col: u64) {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('[')
+    // Offsets go up, so one pass over the text finds every line number.
+    let line: u64 = 1
+    let at: u64 = 0
+    let first = true
+    for b in s.table.cols[col].bad {
+        while at < b.at.to_u64() {
+            if s.table.text[at] == '\n' { line += 1 }
+            at += 1
+        }
+        if !first { o.push_byte(',') }
+        first = false
+        o.push_byte('{')
+        put_int(mut o, "line", line)
+        put_str(mut o, "text", b.text)
+        o.push_byte('}')
+    }
+    o.push_byte(']')
+    s.out = o
+}
+
+/// The first rows as they are written in the file.
+priv fn preview(mut s: Session, limit: u64) {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('[')
+    let spans: Vec<csv.FieldSpan> = []
+    let scratch: Vec<u8> = []
+    for i in 0..std.num.min(limit, s.table.rows.len()) {
+        if s.table.text.len() > 0 {
+            if i > 0 { o.push_byte(',') }
+            o.push_byte('[')
+            let _ = csv.parse_row(s.table.text.view_of(), s.table.rows[i].to_u64(), s.table.opts, 1, mut spans) catch { _ => .None }
+            for k in 0..s.table.cols.len() {
+                if k > 0 { o.push_byte(',') }
+                std.json.push_str(mut o, if k < spans.len() { show_cell(field_text(s.table.text.view_of(), spans[k], mut scratch)) } else { "" })
+            }
+            o.push_byte(']')
+        }
+    }
+    o.push_byte(']')
+    s.out = o
+}
