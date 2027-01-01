@@ -149,7 +149,9 @@ function series(model, w, tall) {
   const n = model.items.length;
   const step = n > 1 ? room / (n - 1) : 0;
   const xs = model.items.map((_, i) => (n > 1 ? pad + i * step : w / 2));
-  const k = (h - top - foot) / (hi - lo || 1);
+  // Room for the lowest value, which is written under its point and above the axis.
+  const under = !filled && model.lines.length === 1 ? 24 : 0;
+  const k = (h - top - foot - under) / (hi - lo || 1);
   const y0 = top + hi * k;
   const baseLine = Math.min(y0, h - foot);
   let svg = "";
