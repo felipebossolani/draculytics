@@ -6,3 +6,4 @@ web/engine.wasm
 test-results/
 playwright-report/
 dist/
+media/*.mp4
