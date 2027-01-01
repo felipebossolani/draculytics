@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>This page was never in the archive · Draculytics</title>
+<link rel="icon" href="/draculytics/icons/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/draculytics/fonts.css">
+<link rel="stylesheet" href="/draculytics/style.css">
+</head>
+<body class="plain">
+<main id="page">
+<div class="asking">
+<p class="brand"><svg class="logo" viewBox="0 0 64 64" width="38" height="38" aria-hidden="true"><path d="M3.25 9h8.5v15h-8.5zM14.75 9H24.75V29C24.75 39.5 23.45 48 20.85 55.5C17.15 48.5 14.75 39 14.75 27ZM27.75 9h8.5v21h-8.5zM49.25 9H39.25V29C39.25 39.5 40.55 48 43.15 55.5C46.85 48.5 49.25 39 49.25 27ZM52.25 9h8.5v15h-8.5z"/></svg>Draculytics</p>
+<h1 id="title">This page was never in the archive.</h1>
+<p class="soft" id="more">Or it was, and someone borrowed it in 1683.</p>
+<p class="answers"><a id="back" href="/draculytics/">Back to the front page</a></p>
+</div>
+<footer><p class="since" id="since">Established 1476. Under the same management.</p></footer>
+</main>
+<script>
+const words = {{words}};
+let saved; try { saved = localStorage.getItem("lang"); } catch {}
+const all = [saved, ...navigator.languages].filter(Boolean).map((l) => Object.keys(words).find((k) => k.split("-")[0].toLowerCase() === l.split("-")[0].toLowerCase()));
+const lang = all.find(Boolean) ?? "en";
+document.documentElement.lang = lang;
+["title", "more", "back", "since"].forEach((id, i) => { document.getElementById(id).textContent = words[lang][i]; });
+</script>
+</body>
+</html>

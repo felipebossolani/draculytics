@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="{{lang}}" data-page="{{lang}}">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{t:title}} · Draculytics</title>
+<meta name="description" content="{{t:description}}">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F4EDDD" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="canonical" href="{{url}}">
+{{alternates}}
+<link rel="icon" href="{{base}}icons/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="{{base}}icons/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="{{base}}icons/apple-touch-icon.png">
+<link rel="manifest" href="{{base}}manifest.webmanifest">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Draculytics">
+<meta property="og:title" content="{{t:title}}">
+<meta property="og:description" content="{{t:description}}">
+<meta property="og:url" content="{{url}}">
+<meta property="og:locale" content="{{locale}}">
+<meta property="og:image" content="{{site}}cards/card-{{lang}}.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{t:title}}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:creator" content="@felipebossolani">
+<meta name="twitter:image" content="{{site}}cards/card-{{lang}}.png">
+<link rel="preload" href="{{base}}fonts/brygada-1918-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{base}}fonts.css">
+<link rel="stylesheet" href="{{base}}style.css">
+<link rel="stylesheet" href="{{base}}chart.css">
+<script type="module" src="{{base}}src/app.js"></script>
+</head>
+<body class="front">
+<input type="file" id="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm,.parquet,.pq" tabindex="-1" aria-hidden="true">
+<main id="page">
+<div class="invite"><p class="brand">Draculytics</p><h1>{{h1}}</h1><noscript><p>{{t:noScript}}</p></noscript></div>
+</main>
+</body>
+</html>

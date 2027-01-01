@@ -1,0 +1,20 @@
+/* The voice of every chart, on the page and on posters. */
+.hit{fill:transparent}
+.mark,.cell{fill:var(--red)}
+.stroke{fill:none;stroke:var(--red);stroke-width:4;stroke-linejoin:round;stroke-linecap:round}
+.s1{stroke:var(--c1);stroke-dasharray:11 7}
+.s2{stroke:var(--c2);stroke-width:6}
+.s3{stroke:var(--c3);stroke-dasharray:1 8;stroke-width:5}
+.s4{stroke:var(--c4)}
+.k0{fill:var(--red)}.k1{fill:var(--c1)}.k2{fill:var(--c2)}.k3{fill:var(--c3)}.k4{fill:var(--c4)}
+.p0{fill:var(--paper)}.p1{fill:var(--red)}
+.others .mark{fill:url(#hatch)}
+.off .mark,.mark.off{fill:var(--pale)}
+.stroke.off{stroke:var(--pale)}
+.off .cell{fill:var(--ink);opacity:.28}
+.cell.none{fill:none}
+.off .val{fill:var(--soft)}
+.base{stroke:var(--ink);stroke-width:2}
+.needle{stroke:var(--ink);stroke-width:1.5;opacity:0}
+.halo{paint-order:stroke;stroke:var(--paper);stroke-width:5px;stroke-linejoin:round}
+.big{font-family:Brygada,serif;font-variant-numeric:proportional-nums;font-weight:500;letter-spacing:-.03em}

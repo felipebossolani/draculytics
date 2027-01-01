@@ -6,13 +6,17 @@
   "type": "module",
   "scripts": {
     "build": "bash scripts/build-wasm.sh",
+    "build:web": "node scripts/build-web.mjs",
+    "serve": "node scripts/serve.mjs",
     "test:engine": "bash scripts/blood.sh test",
-    "test:node": "node --test --test-concurrency=4 tests/node/",
+    "test:node": "node --test --test-concurrency=4 tests/node/*.test.mjs",
     "test:web": "playwright test",
     "bench": "node scripts/bench.mjs"
   },
   "devDependencies": {
     "@duckdb/node-api": "2.0.1-r.2",
     "@playwright/test": "1.66.1"
-  }
+  },
+  "description": "Turn a CSV, Excel or Parquet file into an interactive dashboard in the browser without uploading it",
+  "author": "Felipe Bossolani"
 }
