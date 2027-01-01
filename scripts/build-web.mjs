@@ -12,6 +12,7 @@ const SITE = "https://felipebossolani.github.io/draculytics/";
 const LANGS = ["en", "pt-BR", "es"];
 
 if (!existsSync(join(web, "engine.wasm"))) throw new Error("web/engine.wasm is missing: run npm run build");
+if (!existsSync(join(web, "examples/garlic-exchange.parquet"))) throw new Error("web/examples is missing: run npm run examples");
 rmSync(dist, { recursive: true, force: true });
 cpSync(web, dist, { recursive: true });
 rmSync(join(dist, "src/viewer.js"));
@@ -59,9 +60,9 @@ for (const l of LANGS) {
 const missing = JSON.parse(JSON.stringify(words));
 writeFileSync(join(dist, "404.html"), readFileSync(join(web, "404.html"), "utf8").replace("{{words}}", JSON.stringify(Object.fromEntries(LANGS.map((l) => [l, [missing[l]["missing.title"], missing[l]["missing.more"], missing[l]["missing.back"], missing[l]["footer.since"]]]))).replace(/</g, "\\u003c")));
 
-// The offline copy: every file the page can ask for, under a name that changes with their content.
+// The offline copy: every file the page can ask for except the large examples, under a name that changes with their content.
 const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)]));
-const files = walk(dist).map((f) => relative(dist, f)).filter((f) => !/^(sw\.js|404\.html|cards\/|robots|sitemap)/.test(f)).sort();
+const files = walk(dist).map((f) => relative(dist, f)).filter((f) => !/^(sw\.js|404\.html|cards\/|examples\/|robots|sitemap)/.test(f)).sort();
 const hash = createHash("sha256");
 for (const f of files) hash.update(f).update(readFileSync(join(dist, f)));
 const list = files.map((f) => f.replace(/(^|\/)index\.html$/, "$1") || "./");

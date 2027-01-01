@@ -3,6 +3,7 @@
 private-samples/
 node_modules/
 web/engine.wasm
+web/examples/
 test-results/
 playwright-report/
 dist/

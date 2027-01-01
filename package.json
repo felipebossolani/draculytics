@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "bash scripts/build-wasm.sh",
+    "examples": "node scripts/examples.mjs",
     "build:web": "node scripts/build-web.mjs",
     "serve": "node scripts/serve.mjs",
     "test:engine": "bash scripts/blood.sh test",

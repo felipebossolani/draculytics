@@ -21,6 +21,7 @@ You have a file, a question and a meeting in ten minutes. Drop a CSV, Excel or P
 - **Asks by clicking.** *Sum of amount by month where city is Brașov.* Every underlined word is a choice.
 - **Exports one HTML file** that opens offline and still filters, or a version with only summarized numbers.
 - **Makes posters, prints as a report, and shares links** that hold the questions and never the data.
+- **Lends you a file** if you have none: a castle's ledger in Excel, a night train in CSV, a garlic exchange in Parquet. All invented.
 
 ![The front page: a chart of donations hanging from the top edge](media/front-en.png)
 
@@ -53,6 +54,7 @@ You need Blood 0.0.29, clang 16 or later, wasm-ld and Node 22.
 ```sh
 npm ci
 npm run build
+npm run examples
 npm run build:web
 npm run serve
 ```

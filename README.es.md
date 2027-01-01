@@ -21,6 +21,7 @@ Tienes un archivo, una pregunta y una reunión en diez minutos. Suelta un CSV, E
 - **Pregunta con clics.** *Suma de importe por mes donde ciudad es Brașov.* Cada palabra subrayada es una elección.
 - **Exporta un solo archivo HTML** que se abre sin conexión y sigue filtrando, o una versión solo con números resumidos.
 - **Hace pósteres, se imprime como informe y crea enlaces** que llevan las preguntas y nunca los datos.
+- **Te presta un archivo** si no tienes ninguno: las cuentas de un castillo en Excel, un tren nocturno en CSV, una bolsa del ajo en Parquet. Todo inventado.
 
 ![La portada: un gráfico de donaciones que cuelga del borde superior](media/front-es.png)
 
@@ -53,6 +54,7 @@ Hacen falta Blood 0.0.29, clang 16 o posterior, wasm-ld y Node 22.
 ```sh
 npm ci
 npm run build
+npm run examples
 npm run build:web
 npm run serve
 ```

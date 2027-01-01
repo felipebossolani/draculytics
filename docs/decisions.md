@@ -31,3 +31,7 @@ What was chosen while building, and why. Newest at the end.
 19. **DuckDB is the judge.** Random tables and questions are answered by both, in CSV and Parquet.
 20. **The engine takes no imports.** The build fails if the WebAssembly module asks the host for anything.
 21. **The time limit of the motion is tested with a clock turned by hand,** because a busy machine would otherwise be what is measured.
+
+## Later
+
+22. **Three example files sit next to the sample, one per format.** They are real files, fetched from the site only when asked for, and can be saved and dropped by hand. Each shows what its format brings: a cover page and a total row in Excel, decimal commas and an old encoding in CSV, two million rows in Parquet. `scripts/examples.mjs` invents them at build time, so the repository holds no data files, and the offline copy leaves them out because of their size.

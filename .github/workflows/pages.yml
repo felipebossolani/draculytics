@@ -44,6 +44,7 @@ jobs:
         run: bash scripts/blood.sh pkg fetch
       - run: npm run test:engine
       - run: npm run build
+      - run: npm run examples
       - name: Compare with DuckDB, read ugly files, break the parsers
         run: npm run test:node
         env:

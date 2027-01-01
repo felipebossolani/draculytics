@@ -11,6 +11,7 @@ import { drawFront } from "./front.js";
 import { exportMenu } from "./export.js";
 import { posterMenu } from "./poster.js";
 import { linkTo, readLink } from "./link.js";
+import { EXAMPLES, borrow } from "./examples.js";
 
 const LANGS = ["en", "pt-BR", "es"];
 const SAMPLE_ROWS = 1000000;
@@ -58,11 +59,26 @@ function front() {
   page.replaceChildren(
     h("div", { class: "hanging", id: "hanging" }),
     h("div", { class: "invite" }, brand, h("h1", {}, lines), h("p", { class: "pick" }, act(t("choose"), () => picker.click())), h("p", { class: "soft stays" }, t("stays")), wanted),
-    h("section", { class: "sample" }, h("h2", {}, t("sampleName")), h("p", { class: "soft" }, t("sampleAbout")), h("p", {}, act(t("sampleOpen"), openSample))),
+    h("div", { class: "aside" },
+      h("section", { class: "sample" }, h("h2", {}, t("sampleName")), h("p", { class: "soft" }, t("sampleAbout")), h("p", {}, act(t("sampleOpen"), openSample))),
+      examples()),
     footer(),
   );
   drawFront(document.querySelector("#hanging"), format);
 }
+
+/** Three invented files, one of each kind, for whoever came without one. */
+function examples() {
+  const size = format.nf({ style: "unit", unit: "megabyte", maximumFractionDigits: 0 });
+  return h("section", { class: "examples" }, h("h2", {}, t("examples.title")), h("ul", {}, EXAMPLES.map((x) => {
+    const name = t(`examples.${x.id}`);
+    return h("li", {}, act(name, () => load({ example: x })),
+      h("span", { class: "soft" }, `${x.format}, ${t(`examples.${x.id}Rows`, { n: format.number(x.rows) })}`),
+      h("a", { class: "soft", href: exampleUrl(x), download: x.file, "aria-label": `${t("examples.save")}: ${name}, ${size.format(x.bytes / 1e6)}` }, `${t("examples.save")}, ${size.format(x.bytes / 1e6)}`));
+  })));
+}
+
+const exampleUrl = (x) => new URL(`examples/${x.file}`, base).href;
 
 function footer() {
   const text = t("share.text");
@@ -110,32 +126,37 @@ function warnLarge(file) {
 const openSample = () => load({ sample: true });
 
 /** The logo closes on the file once, and then its bars fill as the file is read. */
-function loading(name, sample) {
+function loading(name, first) {
   state.view = "loading";
   document.body.className = "plain";
   const jaw = h("div", { class: "jaw" });
   jaw.innerHTML = `<svg viewBox="0 0 64 64" aria-hidden="true"><clipPath id="level"><rect id="blood" x="0" y="9" width="64" height="47"/></clipPath><path class="empty" d="${SHAPES.join("")}"/><path class="full" d="${SHAPES.join("")}" clip-path="url(#level)"/></svg>`;
-  const words = h("p", { class: "doing", role: "status" }, t(sample ? "load.inventing" : "load.opening", { name }));
+  const words = h("p", { class: "doing", role: "status" }, t(`load.${first}`, { name }));
   const percent = h("p", { class: "percent" }, "");
-  page.replaceChildren(h("div", { class: "reading" }, h("div", { class: "bite" }, jaw, h("div", { class: "sheet" }, h("span", {}, name))), percent, words, h("p", { class: "soft" }, t("load.aside")), h("p", {}, act(t("cancel"), () => { desk.cancel(); front(); }))));
+  page.replaceChildren(h("div", { class: "reading" }, h("div", { class: "bite" }, jaw, h("div", { class: "sheet" }, h("span", {}, name))), percent, words, h("p", { class: "soft" }, t("load.aside")), h("p", {}, act(t("cancel"), () => { state.fetching?.abort(); desk.cancel(); front(); }))));
   const blood = jaw.querySelector("#blood");
   let phase = "";
   desk.onprogress = (p) => {
-    const done = p.phase === "reading" ? 0.15 + p.done * 0.85 : p.done * 0.15;
+    // A borrowed file has already travelled when it is opened.
+    const done = p.phase === "reading" ? 0.15 + p.done * 0.85 : first === "fetching" && p.phase === "opening" ? 0.15 : p.done * 0.15;
     blood.setAttribute("height", 47 * done);
     percent.textContent = format.nf({ style: "percent" }).format(done);
     if (p.phase !== phase) { phase = p.phase; words.textContent = t(`load.${phase}`, { name }); }
   };
-  desk.onprogress({ phase: sample ? "inventing" : "opening", done: 0 });
+  desk.onprogress({ phase: first, done: 0 });
 }
 
-async function load({ file, sample = false }) {
+async function load({ file, sample = false, example }) {
   closeMenu();
   state.board?.close();
-  Object.assign(state, { file, sample, board: null, options: {}, title: sample ? t("sampleName") : baseName(file.name) });
-  loading(sample ? t("sampleName") : file.name, sample);
+  Object.assign(state, { file, sample, board: null, options: {}, title: sample ? t("sampleName") : example ? t(`examples.${example.id}`) : baseName(file.name) });
+  loading(sample ? t("sampleName") : example ? example.file : file.name, sample ? "inventing" : example ? "fetching" : "opening");
   const bite = new Promise((done) => setTimeout(done, still() ? 0 : 620));
   try {
+    if (example) {
+      const { signal } = state.fetching = new AbortController();
+      file = state.file = await borrow(example, exampleUrl(example), signal, (done) => desk.onprogress({ phase: "fetching", done }));
+    }
     const profile = await desk.do("open", { file, sample: sample ? SAMPLE_ROWS : 0, options: {} });
     await bite;
     if (profile.sheet) state.options.sheet = profile.sheet;

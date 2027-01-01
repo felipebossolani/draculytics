@@ -68,3 +68,32 @@ for (const [lang, path] of [["en", "./"], ["pt-BR", "./pt-BR/"], ["es", "./es/"]
     expect((await reply.body()).length).toBeLessThan(300000);
   });
 }
+
+for (const [name, rows] of [["Castle ledger", "30,000 rows"], ["Night train", "200,000 rows"], ["Garlic exchange", "2,000,000 rows"]]) {
+  test(`Should_OpenAReport_When_TheExampleIs_${name.replace(" ", "")}`, async ({ page }) => {
+    const errors = watch(page);
+    await page.goto("./");
+    await page.getByRole("button", { name }).click();
+    await expect(page.locator(".index .size")).toContainText(rows, { timeout: 50000 });
+    await expect(page.locator(".figures .fig svg")).toHaveCount(4);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("Should_SayTheNetworkIsAway_When_AnExampleCannotBeFetched", async ({ page, context }) => {
+  await page.goto("./");
+  await expect(page.locator(".examples li")).toHaveCount(3);
+  await context.setOffline(true);
+  await page.getByRole("button", { name: "Night train" }).click();
+  await expect(page.getByRole("alert")).toContainText("The example did not arrive.");
+});
+
+test("Should_ReturnToTheFrontPage_When_AnExampleIsCancelled", async ({ page }) => {
+  await page.route("**/night-train.csv", () => {});
+  await page.goto("./");
+  await page.getByRole("button", { name: "Night train" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.locator(".examples li")).toHaveCount(3);
+  await page.waitForTimeout(800);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});

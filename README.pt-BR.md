@@ -21,6 +21,7 @@ Você tem um arquivo, uma pergunta e uma reunião em dez minutos. Solte um CSV, 
 - **Pergunta com cliques.** *Soma de valor por mês onde cidade é Brașov.* Cada palavra sublinhada é uma escolha.
 - **Exporta um único arquivo HTML** que abre offline e continua filtrando, ou uma versão só com números resumidos.
 - **Faz pôster, imprime como relatório e gera links** que levam as perguntas e nunca os dados.
+- **Empresta um arquivo** se você não tiver nenhum: as contas de um castelo em Excel, um trem noturno em CSV, uma bolsa do alho em Parquet. Tudo inventado.
 
 ![A primeira página: um gráfico de doações pendurado no topo](media/front-pt-BR.png)
 
@@ -53,6 +54,7 @@ Acima de 300 MB, a página avisa antes. Não lê Parquet com listas aninhadas, B
 ```sh
 npm ci
 npm run build
+npm run examples
 npm run build:web
 npm run serve
 ```
