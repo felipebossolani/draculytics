@@ -76,6 +76,11 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npx playwright install --with-deps chromium firefox webkit
       - run: npm run test:web
+      - name: Measure a click with one million rows
+        run: |
+          npm run serve &
+          sleep 2
+          node scripts/click.mjs | tee -a "$GITHUB_STEP_SUMMARY"
 
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
