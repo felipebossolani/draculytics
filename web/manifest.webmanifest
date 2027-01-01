@@ -1,0 +1,28 @@
+{
+  "name": "Draculytics",
+  "short_name": "Draculytics",
+  "description": "Drop a CSV, Excel or Parquet file, ask questions by clicking, and get a dashboard. The file never leaves your computer.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F4EDDD",
+  "theme_color": "#F4EDDD",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
