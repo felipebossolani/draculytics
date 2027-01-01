@@ -42,6 +42,12 @@ export function question(part) {
   return q;
 }
 
+/** The same question with something changed. A chart nobody chose by hand gives way to the best one for the new question. */
+export function changed(q, part) {
+  const next = { ...q, ...part };
+  return question("chart" in part || q.chart !== chartsFor(q)[0] ? next : { ...next, chart: "" });
+}
+
 export function request(q, skip, extra = {}) {
   const limits = { bars: [15, 1], columns: [40, 1], heat: [q.grain === GRAIN.text ? 16 : 400, 12], line: [400, 4], area: [400, 1], number: [1, 1] }[q.chart];
   return {

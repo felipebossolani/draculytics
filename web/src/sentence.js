@@ -2,7 +2,7 @@
 
 import { h, openMenu, closeMenu, choices } from "./dom.js";
 import { GRAIN } from "./format.js";
-import { AGGS, aggsFor, chartsFor, grainKey, grainsFor, question, usualGrain } from "./model.js";
+import { AGGS, aggsFor, changed, chartsFor, grainKey, grainsFor, question, usualGrain } from "./model.js";
 
 /** "month of visited_at", or only the name when there is one way to cut it. */
 export function cutName(format, columns, col, grain) {
@@ -31,7 +31,7 @@ export function plain(format, columns, q) {
  */
 export function sentence({ format, columns, q, change, values }) {
   const t = (k, v) => format.t(k, v);
-  const set = (part) => { closeMenu(); change(question({ ...q, ...part })); };
+  const set = (part) => { closeMenu(); change(changed(q, part)); };
   const word = (text, title, build, soft) => {
     const b = h("button", { type: "button", class: soft ? "word soft" : "word", "aria-haspopup": "dialog", "aria-expanded": "false", "data-word": title }, text);
     b.addEventListener("click", () => openMenu(b, title, build));
