@@ -1,12 +1,13 @@
 # Token usage
 
-Draculytics was written with Claude Code. This counts this project only, up to the first release.
+Draculytics was written with Claude Code. This counts this project only, up to the three example files.
 
 | Day | Model | Input | Output | Cache written | Cache read | Total | Cost |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2026-12-31 | claude-opus-5-6 | 237 | 355,801 | 907,923 | 20,974,357 | 22,238,318 | $18.58 |
+| 2026-12-31 | claude-opus-5-6 | 251 | 359,830 | 919,963 | 22,596,709 | 23,876,753 | $19.08 |
+| 2027-01-01 | claude-opus-5-6 | 58 | 35,440 | 350,683 | 3,534,736 | 3,920,917 | $4.22 |
 
-Total: 22,238,318 tokens, $18.58 at API list prices.
+Total: 27,797,670 tokens, $23.30 at API list prices.
 
 ```sh
 CCUSAGE_TELEMETRY_DISABLED=1 npx -y ccusage@latest claude daily --instances --json
