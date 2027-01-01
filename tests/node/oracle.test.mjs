@@ -34,6 +34,9 @@ function makeTable(d) {
       day: d.chance(0.05) ? null : day.toISOString().slice(0, 10),
       secs,
     });
+    // A line with no value at all is not a row, and the engine skips it.
+    const row = list.at(-1);
+    if (["city", "amount", "n", "rate", "day"].every((name) => row[name] === null)) row.n = 0;
   }
   return { list, scale, timed };
 }
