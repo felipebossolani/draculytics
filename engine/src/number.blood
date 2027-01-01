@@ -403,6 +403,13 @@ pub fn read_number(s: [u8], decimal: u8) -> Decimal {
             s2 += 1
         }
     }
+    // Excel writes 80.18 as 801800000000000e-13. Zeros kept here would use up the room for exact sums.
+    if !dropped {
+        while s2 > 0 && mant % 10 == 0 {
+            mant = mant / 10
+            s2 -= 1
+        }
+    }
     if dropped || s2 < 0 || s2 > 18 || mant > 4_000_000_000_000_000_000 {
         let v = approximate(s[st.from..st.to], mark)
         return Decimal { ok: v == v, mant: 0, scale: 0, big: true, approx: if st.negative { 0.0 - v } else { v } }

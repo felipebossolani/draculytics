@@ -191,3 +191,11 @@ test("Should_ComputeOthersFromRows_When_MedianHasManyGroups", async () => {
   const middle = (rest[(rest.length - 1) >> 1] + rest[rest.length >> 1]) / 2;
   assert.equal(Number(a.values.at(-1)), middle);
 });
+
+test("Should_KeepTwoDecimals_When_ExcelStoresBinaryNoise", async () => {
+  const noisy = ["80.18000000000001", "0.30000000000000004", "1234567.8900000001", "10.5"];
+  const e = await open(xlsx([{ name: "s", rows: [["k", "amount"], ...noisy.map((v, i) => [`k${i}`, { v, s: 0 }])] }]));
+  const c = e.call({ op: "profile" }).columns[1];
+  assert.deepEqual([c.scale, c.exact], [2, true]);
+  assert.deepEqual(e.call({ op: "ask", agg: "sum", col: 1 }).values, ["1234658.87"]);
+});
