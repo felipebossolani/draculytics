@@ -2,10 +2,12 @@ import { readFileSync } from "node:fs";
 import { deflateRawSync, crc32 } from "node:zlib";
 import { Engine } from "../../web/src/engine.js";
 
-const wasm = new WebAssembly.Module(readFileSync(new URL("../../web/engine.wasm", import.meta.url)));
+// Compiled when first needed: the browser tests only use the file writers below.
+let compiled;
+const wasm = () => (compiled ??= new WebAssembly.Module(readFileSync(new URL("../../web/engine.wasm", import.meta.url))));
 
 export async function open(data, options = {}) {
-  const e = await Engine.load(wasm);
+  const e = await Engine.load(wasm());
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
   e.start(bytes.length);
   e.push(bytes);
@@ -14,7 +16,7 @@ export async function open(data, options = {}) {
   return e;
 }
 
-export const load = () => Engine.load(wasm);
+export const load = () => Engine.load(wasm());
 
 /** A small seeded generator, so that a failing case can be run again. */
 export function dice(seed) {
