@@ -37,19 +37,17 @@ function choose(options) {
     }
   };
   const first = attempt(options);
-  if (first.good || options.sheet !== undefined) return finish(first);
-  const sheets = first.profile?.sheets.length ?? (first.error.code === "empty" ? 20 : 0);
-  for (let sheet = 1; sheet < sheets; sheet++) {
-    const next = attempt({ ...options, sheet });
-    if (next.good) return next.profile;
-    if (next.error && next.error.code !== "empty") break;
+  const sheets = first.profile?.sheets.length ?? 1;
+  if (!first.good && options.sheet === undefined) {
+    for (let sheet = 1; sheet < sheets; sheet++) {
+      const next = attempt({ ...options, sheet });
+      if (next.good) return next.profile;
+    }
+    // None has: back to the first one.
+    if (sheets > 1) attempt(options);
   }
-  return finish(attempt(options));
-}
-
-function finish({ profile, error }) {
-  if (error) throw error;
-  return profile;
+  if (first.error) throw first.error;
+  return first.profile;
 }
 
 const jobs = {
